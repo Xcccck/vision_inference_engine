@@ -72,10 +72,16 @@ std::string ModelInspectionReport::diagnostic_status() const {
   if (analyzer.status == InspectionStatus::Failed) return "analyzer_failed";
   if (recognition.status == InspectionStatus::Failed) return "recognition_failed";
   if (manifest.generated == InspectionStatus::Failed) return "manifest_generation_failed";
-  if (!manifest.validated) return "manifest_invalid";
   if (user_manifest.loaded && user_manifest.validated == InspectionStatus::Failed) {
     return "user_manifest_invalid";
   }
+  // A generated manifest is a draft: the generator does not guess preprocessing.
+  // A runnable user manifest is a complete deployment contract, so it can carry
+  // the execution tests on its own.
+  const bool runnable_manifest = manifest.validated ||
+                                 (user_manifest.loaded &&
+                                  user_manifest.validated == InspectionStatus::Success);
+  if (!runnable_manifest) return "manifest_invalid";
   if (execution.cpu == ExecutionStatus::Failed) return "cpu_execution_failed";
   if (execution.cuda == ExecutionStatus::Failed) return "cuda_execution_failed";
 
@@ -157,9 +163,9 @@ ModelInspectionReport inspect_model(const std::string& model_path, const Inspect
   if (options.validate_user_manifest && !options.user_manifest_path.empty()) {
     report.user_manifest.loaded = true;
     try {
-      ModelManifest user_manifest = ModelManifest::load_file(options.user_manifest_path);
+      report.user_manifest.manifest = ModelManifest::load_file(options.user_manifest_path);
       ManifestValidator validator;
-      report.user_manifest.validation = validator.validate(user_manifest);
+      report.user_manifest.validation = validator.validate(report.user_manifest.manifest);
       report.user_manifest.validated =
           report.user_manifest.validation.runnable() ? InspectionStatus::Success : InspectionStatus::Failed;
     } catch (const VieError& error) {
@@ -171,13 +177,27 @@ ModelInspectionReport inspect_model(const std::string& model_path, const Inspect
     }
   }
 
-  // Phase 6: Execution testing (optional)
-  if (options.test_cpu_execution && report.manifest.validated) {
+  // Phase 6: Execution testing (optional). The generated manifest leaves the
+  // preprocessing fields unresolved, so it can only drive execution when it is
+  // runnable. A runnable user manifest is authoritative: it is the file the
+  // deployment checklist asks the operator to review.
+  const ModelManifest* execution_manifest = nullptr;
+  if (options.test_cpu_execution || options.test_cuda_execution) {
+    if (report.user_manifest.loaded && report.user_manifest.validated == InspectionStatus::Success) {
+      execution_manifest = &report.user_manifest.manifest;
+      report.execution.manifest_source = "user";
+    } else if (report.manifest.validated) {
+      execution_manifest = &report.manifest.manifest;
+      report.execution.manifest_source = "generated";
+    }
+  }
+
+  if (options.test_cpu_execution && execution_manifest != nullptr) {
     try {
       InferenceEngine engine;
       ModelConfig config;
       config.model_path = model_path;
-      config.manifest = report.manifest.manifest;
+      config.manifest = *execution_manifest;
       config.backend = BackendKind::Auto;
       config.device = DeviceType::Cpu;
 
@@ -187,7 +207,7 @@ ModelInspectionReport inspect_model(const std::string& model_path, const Inspect
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 
       // Create a dummy input tensor
-      const auto& input_spec = report.manifest.manifest.input;
+      const auto& input_spec = execution_manifest->input;
       std::vector<std::int64_t> shape(input_spec.shape.begin(), input_spec.shape.end());
       Tensor input_tensor = Tensor::zeros(DeviceContext(DeviceType::Cpu, 0), DataType::Fp32, shape);
 
@@ -213,19 +233,19 @@ ModelInspectionReport inspect_model(const std::string& model_path, const Inspect
     }
   }
 
-  if (options.test_cuda_execution && report.manifest.validated) {
+  if (options.test_cuda_execution && execution_manifest != nullptr) {
     try {
       InferenceEngine engine;
       ModelConfig config;
       config.model_path = model_path;
-      config.manifest = report.manifest.manifest;
+      config.manifest = *execution_manifest;
       config.backend = BackendKind::Auto;
       config.device = DeviceType::Cuda;
       config.device_id = 0;
 
       engine.load(config);
 
-      const auto& input_spec = report.manifest.manifest.input;
+      const auto& input_spec = execution_manifest->input;
       std::vector<std::int64_t> shape(input_spec.shape.begin(), input_spec.shape.end());
 
       // Create zeros on CPU then copy to CUDA
@@ -348,6 +368,7 @@ std::string inspection_report_to_text(const ModelInspectionReport& report) {
   }
 
   oss << "Execution:\n";
+  oss << "  Manifest Source: " << report.execution.manifest_source << "\n";
   oss << "  CPU EP: " << to_string(report.execution.cpu) << "\n";
   if (report.execution.cpu == ExecutionStatus::Passed) {
     oss << "    Load: " << report.execution.load_ms << " ms\n";
@@ -467,6 +488,7 @@ std::string inspection_report_to_json(const ModelInspectionReport& report) {
   }
 
   oss << "  \"execution\": {\n";
+  oss << "    \"manifest_source\": \"" << report.execution.manifest_source << "\",\n";
   oss << "    \"cpu\": \"" << to_string(report.execution.cpu) << "\"";
   if (report.execution.cpu == ExecutionStatus::Passed) {
     oss << ",\n    \"cpu_load_ms\": " << report.execution.load_ms;

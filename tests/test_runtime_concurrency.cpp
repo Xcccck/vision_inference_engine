@@ -529,6 +529,39 @@ TEST_F(MultiModelConcurrencyTest, MetricsDistinguishSingleAndBatch) {
   EXPECT_EQ(metrics.completed_requests, 3u);
 }
 
+// Phase 16: a static-batch model must never be aggregated above one even when
+// the runtime's max_batch_size allows more. Before the fix the aggregator only
+// looked at the (CPU) image device, so two back-to-back submits formed batch=2
+// and the backend's static-shape check failed both futures.
+TEST_F(MultiModelConcurrencyTest, StaticBatchModelNeverFormsBatchAboveOne) {
+  RuntimeConfig config = concurrent_config();
+  config.batch_aggregation.max_batch_size = 4;
+  config.batch_aggregation.max_wait_time = std::chrono::milliseconds(50);
+
+  Runtime runtime(config);
+  runtime.models().load("model", make_model_config(model_path_));
+  ASSERT_FALSE(runtime.models().get("model")->supports_batch_inference());
+
+  OwnedPixels px1;
+  OwnedPixels px2;
+  std::vector<std::future<DetectionResult>> futures;
+  futures.push_back(runtime.submit("model", make_test_image(px1)));
+  futures.push_back(runtime.submit("model", make_test_image(px2)));
+
+  for (auto& f : futures) {
+    EXPECT_NO_THROW({
+      DetectionResult result = f.get();
+      EXPECT_GT(result.original_width, 0);
+    });
+  }
+
+  auto metrics = runtime.snapshot_metrics();
+  EXPECT_EQ(metrics.completed_requests, 2u);
+  EXPECT_EQ(metrics.failed_requests, 0u);
+  EXPECT_EQ(metrics.total_single_infer_calls, 2u);
+  EXPECT_EQ(metrics.max_batch_size_achieved, 1u);
+}
+
 // =============================================================================
 // ImageInput async lifecycle tests (Phase 9.2.2.2)
 // =============================================================================

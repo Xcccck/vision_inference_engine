@@ -1,6 +1,6 @@
 # 模型兼容性
 
-本文档记录 VIE 当前支持的六类视觉任务、已验证模型、对应协议和执行支持情况。
+本文档记录 VIE 当前支持的七类视觉任务、已验证模型、对应协议和执行支持情况。
 
 ## 1. 支持的任务
 
@@ -10,8 +10,9 @@
 | Segmentation | `segmentation` | YOLOv8 实例分割 |
 | OBB | `obb` | YOLOv8 旋转目标检测 |
 | Pose | `pose` | YOLOv8 人体关键点估计 |
-| RT-DETR | `detection` | RT-DETR 目标检测 |
+| RT-DETR | `detection` | RT-DETR 目标检测（与 YOLOv8 共用 TaskType 和 `infer()` 入口） |
 | Classification | `classification` | 单标签图像分类 |
+| Semantic Segmentation | `semantic_segmentation` | DeepLabV3 逐像素分类 |
 
 ## 2. 已验证模型
 
@@ -63,35 +64,50 @@
 | MobileNetV3-Small | `classification_logits_raw` | `classification_logits` | 17 | [1,3,224,224] | [1,1000] |
 | EfficientNet-B0 | `classification_logits_raw` | `classification_logits` | 17 | [1,3,224,224] | [1,1000] |
 
+### 2.7 Semantic Segmentation
+
+| 模型 | 协议 | 识别器 | Opset | Input Shape | Output Shape |
+|---|---|---|---|---|---|
+| DeepLabV3-MobileNetV3-Large | `deeplabv3_semantic_seg_raw` | `deeplabv3_semantic_segmentation` | 18 | [1,3,520,520] | [1,21,520,520] |
+
+`deeplabv3_semantic_seg_raw` 的输入契约（CPU 与 CUDA Decoder 共用）：
+
+- rank-4、FP32、连续的 per-pixel class logits，`[1, C, H_out, W_out]`，`channel_axis=1`；不做 Softmax。
+- 输出分辨率低于模型输入时，先把 logits 双线性放大到模型输入网格，再逐像素通过 `GeometryTransform` 逆映射回原图并取 ArgMax；`class_ids` 与 `original_width × original_height` 对齐。
+- batch 必须为 1；非 FP32、非连续 Tensor、通道数与 Manifest 不一致都明确拒绝。
+
 ## 3. Batch 支持
 
 | 任务 | Batch 1 | Batch N | 说明 |
 |---|---|---|---|
-| Detection | 支持 | 不支持 | Decoder 仅实现 batch 1 |
+| Detection（CPU） | 支持 | 支持 | 需要动态 batch 轴（`input.shape[0] == -1`，例如 `yolov8n_batch.onnx`）；CPU Decoder 逐样本解码 |
+| Detection（CUDA） | 支持 | 不支持 | CUDA Decoder 显式拒绝 batch > 1 |
 | Segmentation | 支持 | 不支持 | Decoder 仅实现 batch 1 |
 | OBB | 支持 | 不支持 | Decoder 仅实现 batch 1 |
 | Pose | 支持 | 不支持 | Decoder 仅实现 batch 1 |
 | RT-DETR | 支持 | 不支持 | Decoder 仅实现 batch 1 |
 | Classification | 支持 | 不支持 | Decoder 仅实现 batch 1 |
+| Semantic Segmentation | 支持 | 不支持 | Decoder 仅实现 batch 1 |
 
-当前所有 Decoder 仅支持 batch 1。ONNX Analyzer 可以解析动态 batch 维度，但 Engine 不执行 batch N 推理。
+只有 CPU 上的 `yolov8_detect_raw` 配合动态 batch 图才能执行 batch N；静态图即使显式调用 `infer_batch()` 也会被 Backend 的 shape 检查拒绝。Runtime 的动态聚合按模型能力决定是否成批：只有“CPU + Detection + `yolov8_detect_raw` + 动态 batch 轴”的模型会形成 batch > 1，其余请求独占一组并以 batch = 1 执行（Phase 16 起由 `ModelInstance::supports_batch_inference()` 门控）。
 
 ## 4. Dynamic Input 支持
 
 | 任务 | 动态 H/W | 动态 Batch | 说明 |
 |---|---|---|---|
-| Detection | 不支持 | 不支持 | Preprocess 需要固定输入尺寸 |
+| Detection | 不支持 | 支持（CPU） | `input.shape = [-1, 3, H, W]`；空间轴仍须固定 |
 | Segmentation | 不支持 | 不支持 | Preprocess 需要固定输入尺寸 |
 | OBB | 不支持 | 不支持 | Preprocess 需要固定输入尺寸 |
 | Pose | 不支持 | 不支持 | Preprocess 需要固定输入尺寸 |
 | RT-DETR | 不支持 | 不支持 | Preprocess 需要固定输入尺寸 |
 | Classification | 不支持 | 不支持 | Preprocess 需要固定输入尺寸 |
+| Semantic Segmentation | 不支持 | 不支持 | Preprocess 需要固定输入尺寸 |
 
-ONNX Analyzer 可以解析动态维度（symbolic dimensions），但当前 Preprocess 和 Backend 要求固定输入尺寸。如果模型使用动态输入，Manifest Validator 会报告 unresolved critical 错误。
+`ManifestValidator` 只允许 axis 0 动态且其余轴为正（Phase 9.1）；其他动态轴仍是 unresolved critical 错误。ONNX Analyzer 可以解析 symbolic dimensions，但 Preprocess 和 Backend 要求固定的 H/W。
 
 ## 5. CPU EP 支持
 
-所有六类任务都有 CPU Decoder。使用 ORT CPU Backend 时，整个推理链路在 CPU 上执行。
+所有七类任务都有 CPU Decoder。使用 ORT CPU Backend 时，整个推理链路在 CPU 上执行。
 
 | 任务 | CPU EP | 说明 |
 |---|---|---|
@@ -101,6 +117,7 @@ ONNX Analyzer 可以解析动态维度（symbolic dimensions），但当前 Prep
 | Pose | 支持 | YoloV8PoseDecoder |
 | RT-DETR | 支持 | RtdetrDetectionDecoder |
 | Classification | 支持 | ClassificationDecoder / ClassificationProbabilitiesDecoder |
+| Semantic Segmentation | 支持 | SemanticSegmentationDecoder |
 
 ## 6. 严格 CUDA EP 支持
 
@@ -215,23 +232,37 @@ vie_model_inspect model.onnx --report report.json
 vie_model_inspect model.onnx --manifest model.json
 ```
 
-加载用户提供的 Manifest JSON 并验证其有效性。
+加载用户提供的 Manifest JSON 并验证其有效性。验证通过后，同一命令里的执行测试会用这份
+Manifest；报告中的 `manifest_source` 为 `user`。没有可运行的用户 Manifest 时回退到生成
+Manifest（`generated`），两者都不可运行则为 `none`。
 
 ### 9.4 测试 CPU 执行
 
 ```bash
-vie_model_inspect model.onnx --cpu
+vie_model_inspect model.onnx --manifest model.json --cpu
 ```
 
-使用 CPU EP 执行一次推理（需要完整的 Manifest，包括 color、normalization、resize）。
+使用 CPU EP 执行一次真实推理。Manifest 必须完整（color、normalization、resize、
+interpolation）；生成的 Manifest 永远缺这些字段，因此部署校验必须带 `--manifest`。
 
 ### 9.5 测试 CUDA 执行
 
 ```bash
-vie_model_inspect model.onnx --cuda
+vie_model_inspect model.onnx --manifest model.json --cuda
 ```
 
-使用 CUDA EP 执行一次推理（需要完整的 Manifest 和 CUDA 构建）。
+使用 CUDA EP 执行一次推理（需要 CUDA 构建）。默认严格模式
+（`disable_cpu_ep_fallback=1`），Session 建不起来即失败，不会自动回退 CPU。
+
+### 9.6 退出码
+
+| 退出码 | 含义 |
+|---|---|
+| 0 | 分析、识别、Manifest 校验与请求的执行测试全部通过 |
+| 1 | `analyzer_failed` / `recognition_failed` / `manifest_generation_failed` / `manifest_invalid` / `user_manifest_invalid` / `cpu_execution_failed` / `cuda_execution_failed` |
+
+`recognized` 也返回 0，但它只表示模型被识别、Manifest 仍是草稿，不能替代 `--cpu` /
+`--cuda` 的执行结论。
 
 ## 10. 新模型适配流程
 
@@ -239,6 +270,6 @@ vie_model_inspect model.onnx --cuda
 2. **运行 `vie_model_inspect`**：检查 Analyzer 和 Recognizer 是否能正确解析。
 3. **检查 Manifest**：确认生成的 Manifest 是否包含所有必要字段。
 4. **补充语义字段**：如果 color、normalization、resize 为 unresolved，手动填写。
-5. **测试执行**：使用 `--cpu` 和 `--cuda` 测试推理是否正常。
+5. **测试执行**：使用 `--manifest model.json --cpu`（以及 `--cuda`）验证真实 EP 执行；退出码非 0 即失败。
 6. **编写 Recognizer**（可选）：如果模型不被任何 Recognizer 识别，需要编写新的 Recognizer。
 7. **编写 Decoder**（可选）：如果模型的输出协议不被任何 Decoder 支持，需要编写新的 Decoder。

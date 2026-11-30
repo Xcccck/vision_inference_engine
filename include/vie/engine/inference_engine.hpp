@@ -262,10 +262,11 @@ class InferenceEngine {
                                        SegmentationInferTiming* timing = nullptr) {
     return infer_segmentation_options(image, options, timing);
   }
-  // Preprocess, execute, then decode_classification. Only task classification
-  // with classification_logits_raw or classification_probabilities_raw is
-  // accepted. A CUDA output tensor
-  // is copied to CPU here; the decoder then runs Top-K on that CPU tensor.
+  // Preprocess, execute, then decode_classification on the engine device. Only
+  // task classification with classification_logits_raw or
+  // classification_probabilities_raw is accepted. A CUDA output tensor stays on
+  // the device: the CUDA decoder validates, sorts, and runs Top-K in kernels and
+  // copies only the compact top-k entries back to the host.
   ClassificationBatch infer_classification(const ImageInput& image, const ClassificationRuntimeConfig& runtime,
                                            ClassificationInferTiming* timing = nullptr);
   // Phase 12: top_k resolves request > model > framework default (5, capped by
@@ -298,10 +299,12 @@ class InferenceEngine {
   PoseBatch infer_pose(const ImageInput& image, T&& options, PoseInferTiming* timing = nullptr) {
     return infer_pose_options(image, options, timing);
   }
-  // Preprocess, execute, explicit D2H when the output is on CUDA, then the CPU
-  // semantic segmentation decoder (ArgMax over the class axis with inverse
-  // coordinate recovery to the original image). Only task semantic_segmentation
-  // with deeplabv3_semantic_seg_raw is accepted. Returns one dense class map.
+  // Preprocess, execute, then the semantic segmentation decoder on the engine
+  // device. The CPU decoder runs ArgMax over the class axis with inverse
+  // coordinate recovery to the original image; the CUDA decoder resizes and
+  // runs ArgMax in kernels and copies only the dense class map back to the
+  // host. Only task semantic_segmentation with deeplabv3_semantic_seg_raw is
+  // accepted. Returns one dense class map.
   SemanticSegmentationResult infer_semantic_segmentation(const ImageInput& image,
                                                          SemanticSegmentationInferTiming* timing = nullptr);
   RawPredictions decode(const BackendOutput& output) const;

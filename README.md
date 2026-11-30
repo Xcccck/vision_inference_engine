@@ -33,7 +33,7 @@
 - **Manifest 1.0 + provenance**。每个字段标注 `observed` / `metadata` / `inferred` / `user` / `unresolved`；颜色、归一化、resize 这类图上读不出来的语义保持未决，`load()` 直接返回 `UnresolvedField` 而不是猜一个默认值。
 - **任务覆盖**：目标检测、实例分割、语义分割、旋转框、人体关键点、单标签分类。
 - **CPU 与 CUDA 预处理一致**：共用同一采样公式 `source = (index + 0.5) * (source_size / resized_size) - 0.5`，支持 `letterbox` 与 `shortest_side`，几何信息留在 `GeometryTransform` 里而不是塞进 Tensor。
-- **严格 CUDA**：默认 `disable_cpu_ep_fallback=1`，CUDA 失败不回退 CPU；Detection / Instance Segmentation / RT-DETR / Classification / Semantic Segmentation / Pose 都有真正的 CUDA Decoder，筛选、Top-K、ArgMax、NMS 与关键点解码在 GPU 上完成，只把最终结果拷回 Host（分类 `top_k * 8` 字节，语义分割 `width * height * 4` 字节，Pose 每个保留人体 28 字节 + 每关键点 16 字节）。
+- **严格 CUDA**：默认 `disable_cpu_ep_fallback=1`，CUDA 失败不回退 CPU；Detection / Instance Segmentation / RT-DETR / Classification / Semantic Segmentation / Pose / OBB 都有真正的 CUDA Decoder，筛选、Top-K、ArgMax、NMS、关键点解码与旋转 NMS 在 GPU 上完成，只把最终结果拷回 Host（分类 `top_k * 8` 字节，语义分割 `width * height * 4` 字节，Pose 每个保留人体 28 字节 + 每关键点 16 字节，OBB 每个保留框 32 字节）。
 - **运行时层**：多模型生命周期管理、线程池、`submit()` → `std::future`、动态 batch 聚合、设备感知执行调度（饱和 GPU 不会阻塞 CPU 队列）、CPU→CUDA 输入 staging、指标采集。
 - **零拷贝输入**：`ImageInput` 只借用调用方内存，写明设备、布局、颜色、dtype 和行距。
 - **诊断可交付**：模型检查、provider placement 审计、端到端部署校验都有独立工具和 Python 报告。
@@ -233,13 +233,13 @@ std::future<vie::DetectionResult> fut = runtime.submit("det", image, options);
 ## 测试
 
 ```bash
-ctest --test-dir build-ort --output-on-failure          # CPU + ORT：433 个用例
-ctest --test-dir build-ort-gpu --output-on-failure      # CUDA + ORT：537 个用例（535 通过；2 个并发用例在 CUDA 构建下跳过，2 个 Yolov8BatchCuda 用例显式禁用； 含 Phase 13/14/15 真实模型 CUDA Decoder E2E）
+ctest --test-dir build-ort --output-on-failure          # CPU + ORT：438 个用例
+ctest --test-dir build-ort-gpu --output-on-failure      # CUDA + ORT：542 个用例（540 通过；2 个并发用例在 CUDA 构建下跳过，2 个 Yolov8BatchCuda 用例显式禁用； 含 Phase 13/14/15 真实模型 CUDA Decoder E2E）
 ```
 
 缺 fixture 时真实模型用例走 `VIE_REQUIRE_MODEL` 跳过而不是失败，所以新 clone 直接 `ctest` 也是全绿 —— 但那意味着约 78 个用例根本没跑。要验证真实模型链路，先执行 `python3 tools/export_test_models.py`，跳过数应归零。
 
-49 个测试源文件覆盖 Tensor / Manifest / Analyzer / Recognizer / Decoder / Preprocess / Runtime / OpenCV 适配。sanitizer 构建：
+50 个测试源文件覆盖 Tensor / Manifest / Analyzer / Recognizer / Decoder / Preprocess / Runtime / OpenCV 适配。sanitizer 构建：
 
 ```bash
 cmake -S . -B build-asan -DCMAKE_BUILD_TYPE=Debug -DVIE_ENABLE_ONNXRUNTIME=ON \
@@ -261,7 +261,7 @@ target_link_libraries(your_app PRIVATE vie::vie)   # include 目录与 VIE_HAS_*
 
 **CUDA 上线检查清单**：
 
-1. `vie_model_inspect model.onnx --manifest model.json --cuda` 确认能建 Session；
+1. `vie_model_inspect model.onnx --manifest model.json --cuda` 确认能建 Session 并真正执行一次；用户 Manifest 会驱动执行测试，退出码 0 才算通过；
 2. `vie_ort_profile_inspect` 确认没有节点掉回 CPU。已知 `yolov8n.onnx`（opset 20）在 ORT 1.20.1 CUDA EP 下缺 Resize v19 kernel，严格模式建 Session 失败，用 `tools/diagnostics/model_deployment/convert_onnx_opset.py` 降到 opset 18，或显式 `cuda_cpu_ep_fallback=true` 接受混合执行；
 3. `python3 tools/diagnostics/model_deployment/validate_model_deployment.py --model m.onnx --target-device cuda` 出完整部署报告。
 
@@ -273,7 +273,7 @@ target_link_libraries(your_app PRIVATE vie::vie)   # include 目录与 VIE_HAS_*
 - TensorRT / PyTorch 解析未实现。
 - 推理参数由统一的 `InferenceOptions` / `ModelConfig::inference_options` / Manifest 解析（Phase 12）；不是所有 Decoder 都有全部参数：RT-DETR 没有 NMS 参数，语义分割没有可配置后处理参数，Pose 没有关键点分数阈值。
 - 单个 `InferenceEngine` 非线程安全；重叠调用是数据竞争，库不会自动排队。
-- 异步 `submit()` 只接受 CPU 输入；batch > 1 仅 CPU 上的 `yolov8_detect_raw` 支持，其余任务与 CUDA 返回 `Unsupported`。
+- 异步 `submit()` 只接受 CPU 输入；batch > 1 仅 CPU 上的 `yolov8_detect_raw` 支持，其余任务与 CUDA 返回 `Unsupported`。静态 batch=1 图即使 `max_batch_size > 1` 也只按 batch = 1 执行（Phase 16 起由模型能力门控）。
 - Classification / Semantic Segmentation / Detection / Instance Segmentation / RT-DETR / Pose / OBB 都有 CPU 与 CUDA 两条解码路径。OBB CUDA Decoder 只接受 rank-3 FP32、连续、batch = 1 的 `[1, C, P]`（`channel_axis=1`）或 `[1, P, C]`（`channel_axis=2`），坐标视为已解码的模型输入空间值，角度按 `[-π/4, 3π/4]` 弧度校验；`d2h_bytes` 只统计保留框的紧凑 payload（`kept * 32`），控制字不计入。
 - Pose CUDA Decoder 只接受 rank-3 FP32、连续、batch = 1 的 `[1, C, P]`（`channel_axis=1`）或 `[1, P, C]`（`channel_axis=2`），坐标视为已解码的模型输入空间值并按 `GeometryTransform` 逆映射回原图；不支持 batch > 1、非 FP32、非连续 Tensor 与模型内置 NMS。`d2h_bytes` 只统计最终保留结果的紧凑 payload（`kept * 28 + kept * keypoints * 16`），控制字与诊断数据不计入。
 - 多人跟踪、ReID、动作识别未实现。
@@ -283,6 +283,7 @@ target_link_libraries(your_app PRIVATE vie::vie)   # include 目录与 VIE_HAS_*
 - [docs/MODEL_COMPATIBILITY.md](docs/MODEL_COMPATIBILITY.md) — 任务/模型/协议矩阵、错误码、新模型适配流程
 - [docs/RUNTIME_ARCHITECTURE.md](docs/RUNTIME_ARCHITECTURE.md) — 运行时、队列、聚合与调度设计
 - [docs/DESIGN_NOTES.md](docs/DESIGN_NOTES.md) — 各 Phase 的实现语义与边界约束（原 README 明细）
+- [docs/SYSTEM_CAPABILITY_AUDIT.md](docs/SYSTEM_CAPABILITY_AUDIT.md) — 七类任务的接口/实现/测试/真实模型四层证据与能力边界（Phase 16）
 - [docs/research/](docs/research/) — 架构审计、基准结果与单项调研
 - [examples/](examples/)、[tools/](tools/) — 可运行示例与诊断工具源码
 

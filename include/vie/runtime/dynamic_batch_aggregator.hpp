@@ -28,7 +28,8 @@ struct BatchWorkItem {
 // Groups requests by ModelInstance identity and effective inference config
 // (ResolvedInferenceConfig::fingerprint()), so two requests with different
 // thresholds never share a batch even when they target the same model.
-// Flushes a batch when:
+// A request whose InferenceRequest::batchable is false never shares a group:
+// the model graph or decoder only accepts batch size 1. Flushes a batch when:
 //   - max_batch_size is reached (immediate flush),
 //   - max_wait_time elapses since the oldest request in the group (timeout flush),
 //   - shutdown is initiated (drain flush).
@@ -76,14 +77,18 @@ class DynamicBatchAggregator {
   struct PendingGroup {
     std::shared_ptr<ModelInstance> model;
     std::string config_key;
+    // False for a group formed by a request the model cannot execute with
+    // batch > 1. Such a group never accepts another request and flushes at 1.
+    bool batchable = true;
     std::vector<InferenceRequest> requests;
     std::chrono::steady_clock::time_point deadline;  // When to flush at latest
   };
 
-  // Find or create a group for the given model instance and effective config.
-  // Returns nullptr if adding would exceed max_pending_requests.
+  // Find or create a group for the given model instance, effective config, and
+  // batch capability. Returns nullptr if adding would exceed
+  // max_pending_requests. A non-batchable request always gets a fresh group.
   PendingGroup* find_or_create_group(const std::shared_ptr<ModelInstance>& model,
-                                     const std::string& config_key);
+                                     const std::string& config_key, bool batchable);
 
   // Pop a group out of the pending map (for flush).
   BatchWorkItem extract_group(PendingGroup& group);

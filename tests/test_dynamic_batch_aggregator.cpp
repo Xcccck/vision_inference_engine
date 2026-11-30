@@ -215,6 +215,61 @@ TEST_F(DynamicBatchAggregatorTest, AddReachesMaxBatchSizeFlushes) {
   EXPECT_EQ(agg.pending_count(), 0u);
 }
 
+// Phase 16: a request the model cannot batch must flush alone even when
+// max_batch_size is larger. Before the fix, two such requests formed a batch
+// that the static graph or the decoder rejected, failing every future in it.
+TEST_F(DynamicBatchAggregatorTest, NonBatchableRequestFlushesAlone) {
+  auto metrics = make_metrics();
+  auto cfg = default_config();
+  cfg.max_batch_size = 4;
+  DynamicBatchAggregator agg(cfg, metrics);
+
+  auto model = std::make_shared<ModelInstance>("test", mock_model_config(), metrics);
+
+  {
+    OwnedPixels pixels;
+    auto request = make_request(model, make_image(pixels));
+    request.batchable = false;
+    auto result = agg.add(std::move(request));
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->requests.size(), 1u);
+  }
+
+  EXPECT_EQ(agg.pending_count(), 0u);
+  EXPECT_EQ(agg.group_count(), 0u);
+}
+
+// A non-batchable request gets its own group and never joins a pending
+// batchable group for the same model and config.
+TEST_F(DynamicBatchAggregatorTest, NonBatchableRequestDoesNotJoinBatchableGroup) {
+  auto metrics = make_metrics();
+  auto cfg = default_config();
+  cfg.max_batch_size = 4;
+  DynamicBatchAggregator agg(cfg, metrics);
+
+  auto model = std::make_shared<ModelInstance>("test", mock_model_config(), metrics);
+
+  {
+    OwnedPixels pixels;
+    auto request = make_request(model, make_image(pixels));
+    EXPECT_FALSE(agg.add(std::move(request)).has_value());
+    EXPECT_EQ(agg.pending_count(), 1u);
+  }
+
+  {
+    OwnedPixels pixels;
+    auto request = make_request(model, make_image(pixels));
+    request.batchable = false;
+    auto result = agg.add(std::move(request));
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->requests.size(), 1u);
+  }
+
+  // The batchable request is still pending on its own.
+  EXPECT_EQ(agg.pending_count(), 1u);
+  EXPECT_EQ(agg.group_count(), 1u);
+}
+
 TEST_F(DynamicBatchAggregatorTest, DifferentModelsCreateSeparateGroups) {
   auto metrics = make_metrics();
   auto cfg = default_config();
@@ -589,6 +644,19 @@ TEST_F(BatchRuntimeIntegrationTest, BatchModelExecutesMultipleRequests) {
   auto metrics = runtime.snapshot_metrics();
   EXPECT_EQ(metrics.completed_requests, 4u);
   EXPECT_GE(metrics.total_batches, 1u);
+}
+
+// Phase 16: batch capability is derived from the loaded graph shape, not from
+// the request or the runtime configuration. A dynamic batch axis keeps
+// aggregation; a static batch=1 graph opts out of it.
+TEST_F(BatchRuntimeIntegrationTest, BatchCapabilityFollowsGraphShape) {
+  Runtime dynamic_runtime(batch_config());
+  dynamic_runtime.models().load("batch_model", batch_model_config());
+  EXPECT_TRUE(dynamic_runtime.models().get("batch_model")->supports_batch_inference());
+
+  Runtime fixed_runtime(batch_config());
+  fixed_runtime.models().load("fixed", fixed_model_config());
+  EXPECT_FALSE(fixed_runtime.models().get("fixed")->supports_batch_inference());
 }
 
 TEST_F(BatchRuntimeIntegrationTest, SingleBatchFlushesOnTimeout) {

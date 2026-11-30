@@ -277,7 +277,8 @@ if(VIE_BUILD_TESTS)
   if(VIE_ENABLE_ONNXRUNTIME)
     target_sources(vie_tests PRIVATE tests/test_onnxruntime_backend.cpp)
     if(VIE_ENABLE_ONNXRUNTIME_CUDA)
-      target_sources(vie_tests PRIVATE tests/test_onnxruntime_cuda_backend.cpp)
+      target_sources(vie_tests PRIVATE tests/test_onnxruntime_cuda_backend.cpp
+                                     tests/test_cuda_decoder_e2e.cpp)
       set_property(TARGET vie_tests APPEND PROPERTY BUILD_RPATH "${VIE_ONNXRUNTIME_GPU_LIB_DIR}")
     else()
       set_property(TARGET vie_tests APPEND PROPERTY BUILD_RPATH "${VIE_ONNXRUNTIME_LIB_DIR}")
@@ -290,8 +291,7 @@ if(VIE_BUILD_TESTS)
                                    tests/test_classification_cuda_decoder.cpp
                                    tests/test_semantic_segmentation_cuda.cpp
                                    tests/test_pose_cuda_decoder.cpp
-                                   tests/test_obb_cuda_decoder.cpp
-                                   tests/test_cuda_decoder_e2e.cpp)
+                                   tests/test_obb_cuda_decoder.cpp)
     set_property(TARGET vie_tests APPEND PROPERTY BUILD_RPATH "${CUDAToolkit_LIBRARY_DIR}")
   endif()
   include(GoogleTest)

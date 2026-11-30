@@ -152,6 +152,36 @@ TEST(ModelInspection, JsonOutputContainsExpectedFields) {
   EXPECT_NE(json.find("\"status\""), std::string::npos);
 }
 
+// Phase 16: a runnable user manifest must drive the execution tests. The
+// generated manifest intentionally leaves preprocessing fields unresolved, so
+// without this the inspection tool could validate a deployment manifest and
+// then never exercise it.
+#if defined(VIE_HAS_ONNXRUNTIME)
+TEST(ModelInspection, RunnableUserManifestDrivesExecution) {
+  const std::string model_path = test_data_dir() + "yolov8n.onnx";
+  const std::string manifest_path =
+      std::string(VIE_SOURCE_DIR) + "/tools/diagnostics/model_deployment/yolov8n.manifest.json";
+  if (!file_exists(model_path) || !file_exists(manifest_path)) {
+    GTEST_SKIP() << "yolov8n fixture or deployment manifest not found";
+  }
+
+  vie::InspectionOptions options;
+  options.validate_user_manifest = true;
+  options.user_manifest_path = manifest_path;
+  options.test_cpu_execution = true;
+
+  vie::ModelInspectionReport report = vie::inspect_model(model_path, options);
+
+  EXPECT_EQ(report.user_manifest.validated, vie::InspectionStatus::Success);
+  // The generated draft stays unresolved; it must not gate the execution test.
+  EXPECT_FALSE(report.manifest.validated);
+  EXPECT_EQ(report.execution.manifest_source, "user");
+  EXPECT_EQ(report.execution.cpu, vie::ExecutionStatus::Passed);
+  EXPECT_EQ(report.execution.cuda, vie::ExecutionStatus::NotTested);
+  EXPECT_EQ(report.diagnostic_status(), "cpu_tested");
+}
+#endif  // VIE_HAS_ONNXRUNTIME
+
 // Test diagnostic status values
 TEST(ModelInspection, DiagnosticStatusValues) {
   // Analyzer failed
@@ -197,6 +227,33 @@ TEST(ModelInspection, DiagnosticStatusValues) {
     report.manifest.generated = vie::InspectionStatus::Success;
     report.manifest.validated = true;
     EXPECT_EQ(report.diagnostic_status(), "recognized");
+  }
+
+  // Generated draft unresolved, runnable user manifest present: the user
+  // manifest is a complete deployment contract and must not be reported as
+  // manifest_invalid.
+  {
+    vie::ModelInspectionReport report;
+    report.analyzer.status = vie::InspectionStatus::Success;
+    report.recognition.status = vie::InspectionStatus::Success;
+    report.recognition.result.status = vie::RecognitionStatus::Recognized;
+    report.manifest.generated = vie::InspectionStatus::Success;
+    report.manifest.validated = false;
+    report.user_manifest.loaded = true;
+    report.user_manifest.validated = vie::InspectionStatus::Success;
+    EXPECT_EQ(report.diagnostic_status(), "recognized");
+  }
+
+  // An invalid user manifest is more actionable than the generated draft.
+  {
+    vie::ModelInspectionReport report;
+    report.analyzer.status = vie::InspectionStatus::Success;
+    report.recognition.status = vie::InspectionStatus::Success;
+    report.manifest.generated = vie::InspectionStatus::Success;
+    report.manifest.validated = false;
+    report.user_manifest.loaded = true;
+    report.user_manifest.validated = vie::InspectionStatus::Failed;
+    EXPECT_EQ(report.diagnostic_status(), "user_manifest_invalid");
   }
 }
 

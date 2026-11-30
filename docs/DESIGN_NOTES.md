@@ -52,9 +52,16 @@ vie_model_inspect model.onnx --cuda
 
 - `analyzer_failed`：ONNX 文件无法解析
 - `recognition_failed`：没有 Recognizer 接受该模型
-- `manifest_invalid`：Manifest 缺少关键语义字段（color、normalization、resize）
-- `recognized`：模型被识别，但 Manifest 不完整
+- `manifest_generation_failed`：Manifest 生成失败
+- `user_manifest_invalid`：`--manifest` 给出的 Manifest 校验失败
+- `manifest_invalid`：生成草稿与用户 Manifest 都不能运行（缺 color、normalization、resize 等关键语义）
+- `recognized`：模型被识别，但 Manifest 仍是草稿
 - `cpu_tested` / `cuda_tested`：对应 EP 执行成功
+
+`--manifest` 校验通过后，同一次调用里的 `--cpu` / `--cuda` 会用这份 Manifest 执行，
+报告中的 `execution.manifest_source` 为 `user`；没有可用用户 Manifest 时用生成草稿
+（`generated`），两者都不可运行则为 `none`。退出码 0 只在没有失败状态时返回，
+`recognized` 也是 0，但它不是可运行证明。
 
 详见 [docs/MODEL_COMPATIBILITY.md](docs/MODEL_COMPATIBILITY.md)。
 
@@ -205,6 +212,15 @@ Phase 8 引入了 Runtime 层，支持多模型管理和并发推理。
 - **ModelManager**：多模型生命周期管理（加载/卸载/查询）
 - **Runtime**：顶层协调器，集成线程池、模型管理和指标收集
 - **MetricsCollector**：线程安全的性能指标收集器
+
+### 动态 batch 能力门控（Phase 16）
+
+`Runtime::submit()` 在冻结请求配置时一并记录 `ModelInstance::supports_batch_inference()`：
+只有已加载、CPU、`TaskType::Detection`、协议 `yolov8_detect_raw`、rank-4 且
+`input.shape[0] == -1` 的模型可以接受 batch > 1。结果写入 `InferenceRequest::batchable`。
+聚合器只让 batchable 请求进入共享分组；非 batchable 请求独占一组，`max_batch` 强制为 1，
+立即以 `infer()` 执行。这样静态图模型与 CUDA 模型不会因为默认 `max_batch_size=4` 被合成
+一个后端或 Decoder 必然拒绝的 batch。
 
 ### 并发模型
 

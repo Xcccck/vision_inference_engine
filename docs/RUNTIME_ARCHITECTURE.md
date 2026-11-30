@@ -318,6 +318,7 @@ Automatically groups compatible single-image requests into batches for `infer_ba
 
 **Features**:
 - Groups requests by `ModelInstance` pointer identity **and** the effective inference config fingerprint (`ResolvedInferenceConfig::fingerprint()`, Phase 12). Two requests with different thresholds never share a batch, even for the same model.
+- **Phase 16**: grouping also requires `InferenceRequest::batchable`, frozen at submit time from `ModelInstance::supports_batch_inference()`. A non-batchable request never joins a group and is flushed alone at batch size 1.
 - Flush on batch full (`max_batch_size` reached)
 - Flush on timeout (`max_wait_time` elapsed since first request in group)
 - Flush on shutdown (all pending groups drained)
@@ -326,6 +327,22 @@ Automatically groups compatible single-image requests into batches for `infer_ba
 - Backpressure via `max_pending_requests` limit
 
 **Thread Safety**: NOT thread-safe — designed for single aggregator thread access only.
+
+### Batch Capability Gating (Phase 16)
+
+**Location**: `include/vie/runtime/model_instance.hpp`, `src/runtime/model_instance.cpp`, `include/vie/runtime/inference_request.hpp`, `src/runtime/runtime.cpp`, `src/runtime/dynamic_batch_aggregator.cpp`
+
+Before Phase 16 the aggregator inferred batchability from `ImageInput.device`. `Runtime::submit()` only accepts CPU images, so that check always passed and a static batch=1 graph (or a CUDA model) could be merged into a batch > 1 under the default `max_batch_size=4`; the backend shape check or the CUDA decoder then rejected the whole batch and every future in it failed.
+
+`ModelInstance::supports_batch_inference()` now answers the question from the loaded model:
+
+- `engine_.loaded()` is true and the engine device is CPU;
+- `manifest.task == TaskType::Detection` and `manifest.decoder.protocol == "yolov8_detect_raw"`;
+- `manifest.input.shape` is rank 4 with `shape[0] == -1` (dynamic batch axis).
+
+`Runtime::submit()` stores the result in `InferenceRequest::batchable`. The aggregator only searches for a shared group when `batchable` is true; otherwise it creates a group that holds exactly that request, and `effective_max_batch_size()` is forced to 1 for the group. Batchable and non-batchable requests never mix, even for the same model and fingerprint.
+
+Coverage: `StaticBatchModelNeverFormsBatchAboveOne` (Runtime, static graph stays at batch 1), `NonBatchableRequestFlushesAlone`, `NonBatchableRequestDoesNotJoinBatchableGroup`, `BatchCapabilityFollowsGraphShape` (aggregator + `ModelInstance`).
 
 ### Device-aware Execution Scheduling (Phase 9.3)
 

@@ -40,6 +40,13 @@ class ModelInstance {
     return execution_resource_from_device(engine_.device());
   }
 
+  // Phase 16: whether this loaded instance can consume a batch larger than one
+  // through infer_batch(). True only for a CPU detection model with protocol
+  // yolov8_detect_raw and a dynamic batch axis (input.shape[0] == -1). CUDA
+  // decoders and every other task reject batch > 1, and a static graph rejects
+  // any batch size other than the one it declares.
+  bool supports_batch_inference() const;
+
   // Thread-safe inference methods (serialize concurrent calls)
   DetectionBatch infer(const ImageInput& image, DetectionInferTiming* timing = nullptr);
 

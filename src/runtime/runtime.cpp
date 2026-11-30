@@ -203,6 +203,11 @@ std::future<DetectionResult> Runtime::submit(const std::string& model_id, ImageI
   request.model = model;
   request.config = effective;
   request.config_key = effective.fingerprint();
+  // Phase 16: freeze the model's batch capability with the request. The
+  // aggregator must never form a batch larger than one for a static graph or
+  // for a decoder that rejects batch > 1; doing so would fail every future in
+  // the batch instead of only the offending request.
+  request.batchable = model->supports_batch_inference();
   request.submitted_at = std::chrono::steady_clock::now();
 
   // Phase 9.2.2.2/11.1: Deep-copy CPU pixel data so the caller can safely

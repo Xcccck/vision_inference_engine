@@ -28,14 +28,16 @@ DynamicBatchAggregator::DynamicBatchAggregator(BatchAggregationConfig config,
 
 std::size_t DynamicBatchAggregator::effective_max_batch_size(bool is_cuda) const {
   if (!config_.enabled) return 1;
-  // CUDA models: force batch_size=1 (CUDA decoder rejects Batch>1)
+  // CUDA requests: force batch_size=1 (CUDA decoders reject Batch>1). Runtime
+  // currently rejects CUDA images at submit, but the guard is kept so a future
+  // CUDA submit path cannot silently form a batch the decoder refuses.
   if (is_cuda) return 1;
   return config_.max_batch_size;
 }
 
 DynamicBatchAggregator::PendingGroup*
 DynamicBatchAggregator::find_or_create_group(const std::shared_ptr<ModelInstance>& model,
-                                             const std::string& config_key) {
+                                             const std::string& config_key, bool batchable) {
   // Check total pending count against limit
   if (pending_count() >= config_.max_pending_requests) {
     return nullptr;  // Backpressure: too many pending requests
@@ -43,9 +45,13 @@ DynamicBatchAggregator::find_or_create_group(const std::shared_ptr<ModelInstance
 
   // Look for an existing group with the same ModelInstance and effective
   // config. Same model + different policy must stay in separate batches.
-  for (auto& group : groups_) {
-    if (group.model.get() == model.get() && group.config_key == config_key) {
-      return &group;
+  // A non-batchable request is never merged, and a batchable request never
+  // joins a group that was formed as non-batchable.
+  if (batchable) {
+    for (auto& group : groups_) {
+      if (group.batchable && group.model.get() == model.get() && group.config_key == config_key) {
+        return &group;
+      }
     }
   }
 
@@ -54,12 +60,14 @@ DynamicBatchAggregator::find_or_create_group(const std::shared_ptr<ModelInstance
   auto& group = groups_.back();
   group.model = model;
   group.config_key = config_key;
+  group.batchable = batchable;
   group.deadline = std::chrono::steady_clock::now() + config_.max_wait_time;
   return &group;
 }
 
 std::optional<BatchWorkItem> DynamicBatchAggregator::add(InferenceRequest request) {
-  auto* group = find_or_create_group(request.model, request.config_key);
+  const bool request_batchable = request.batchable;
+  auto* group = find_or_create_group(request.model, request.config_key, request_batchable);
   if (!group) {
     // Backpressure: cannot accept more pending requests.
     // This should not normally happen because the RequestQueue is already bounded,
@@ -78,12 +86,15 @@ std::optional<BatchWorkItem> DynamicBatchAggregator::add(InferenceRequest reques
 
   group->requests.push_back(std::move(request));
 
-  // Determine effective max batch size based on device
+  // Determine effective max batch size based on device. A group formed by a
+  // request the model cannot batch must flush at one even when aggregation is
+  // enabled: the backend shape check or decoder would reject a larger batch.
   bool is_cuda = false;
   if (!group->requests.empty() && group->requests.back().image.device == DeviceType::Cuda) {
     is_cuda = true;
   }
-  const std::size_t max_batch = effective_max_batch_size(is_cuda);
+  const std::size_t max_batch =
+      request_batchable ? effective_max_batch_size(is_cuda) : 1;
 
   // Check if the group has reached max batch size
   if (group->requests.size() >= max_batch) {

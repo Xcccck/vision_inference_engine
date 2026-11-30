@@ -48,6 +48,11 @@ struct InferenceRequest {
   // policies never share a batch.
   ResolvedInferenceConfig config;
   std::string config_key;
+  // Set by Runtime::submit() from ModelInstance::supports_batch_inference().
+  // A non-batchable request never shares an aggregation group: the model graph
+  // or decoder only accepts batch size 1, so joining it with another request
+  // would make the whole batch fail.
+  bool batchable = true;
   std::chrono::steady_clock::time_point submitted_at;
   std::promise<DetectionResult> promise;
 

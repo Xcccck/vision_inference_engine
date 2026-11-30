@@ -5,7 +5,8 @@
 //  * Semantic segmentation: DeepLabV3-MobileNetV3-Large (COCO/VOC weights) at
 //    testdata/onnx/deeplabv3_mobilenet_v3_large_520_opset18.onnx; 21 classes,
 //    input "image" [1, 3, 520, 520], output "out" [1, 21, 520, 520].
-// Only compiled when VIE_ENABLE_CUDA is on.
+// Only compiled when VIE_ENABLE_ONNXRUNTIME_CUDA is on (it links the ORT CUDA
+// backend, which a CUDA-only build does not contain).
 
 #include "test_util.hpp"
 

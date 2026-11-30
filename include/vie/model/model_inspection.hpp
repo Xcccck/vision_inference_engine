@@ -45,6 +45,10 @@ struct ManifestInspection {
 struct UserManifestInspection {
   bool loaded = false;
   InspectionStatus validated = InspectionStatus::NotRun;
+  // Parsed manifest, kept so a runnable user manifest can drive the optional
+  // execution tests. The generated manifest intentionally leaves preprocessing
+  // fields unresolved and therefore cannot be executed as-is.
+  ModelManifest manifest;
   ManifestValidation validation;
   std::string load_error;
   std::string validate_error;
@@ -55,6 +59,10 @@ struct ExecutionInspection {
   ExecutionStatus cuda = ExecutionStatus::NotTested;
   std::string cpu_error;
   std::string cuda_error;
+  // Which manifest drove the execution tests: "user" for a runnable
+  // user-supplied manifest, "generated" for a runnable generated manifest,
+  // "none" when no execution test ran.
+  std::string manifest_source = "none";
   double load_ms = 0;
   double infer_ms = 0;
   std::size_t output_bytes = 0;

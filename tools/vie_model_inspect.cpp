@@ -100,11 +100,15 @@ int main(int argc, char** argv) {
       std::cerr << "Report written to " << report_path << "\n";
     }
 
-    // Return non-zero if the model is not runnable
-    if (report.diagnostic_status() == "analyzer_failed" ||
-        report.diagnostic_status() == "recognition_failed" ||
-        report.diagnostic_status() == "manifest_generation_failed" ||
-        report.diagnostic_status() == "manifest_invalid") {
+    // Return non-zero if the model is not runnable, the supplied manifest is
+    // invalid, or a requested execution test failed. A failed execution test
+    // is a deployment conclusion, not a warning: reporting it while exiting 0
+    // let CI accept a model that cannot run on the requested device.
+    const std::string status = report.diagnostic_status();
+    if (status == "analyzer_failed" || status == "recognition_failed" ||
+        status == "manifest_generation_failed" || status == "manifest_invalid" ||
+        status == "user_manifest_invalid" || status == "cpu_execution_failed" ||
+        status == "cuda_execution_failed") {
       return 1;
     }
     return 0;

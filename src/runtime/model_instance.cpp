@@ -46,6 +46,21 @@ ModelInstance::ModelInstance(const std::string& id, const ModelConfig& config,
   metrics_->record_model_load();
 }
 
+// Phase 16: batch capability is a property of the loaded model, not of the
+// request. Only the CPU YOLOv8 detection path has a decoder that consumes an
+// arbitrary N (decode_cpu_batch reads tensor.shape()[0]); the CUDA decoder and
+// every other task reject batch > 1, and a static graph rejects any batch size
+// but the one it declares. A dynamic batch axis (-1) is therefore required.
+bool ModelInstance::supports_batch_inference() const {
+  if (!engine_.loaded()) return false;
+  if (engine_.device().device() != DeviceType::Cpu) return false;
+  const ModelManifest& manifest = engine_.manifest();
+  if (manifest.task != TaskType::Detection) return false;
+  if (manifest.decoder.protocol != "yolov8_detect_raw") return false;
+  if (manifest.input.shape.size() != 4) return false;
+  return manifest.input.shape[0] == -1;
+}
+
 DetectionBatch ModelInstance::infer(const ImageInput& image, DetectionInferTiming* timing) {
   std::lock_guard<std::mutex> lock(mutex_);
   InferenceGuard guard(metrics_, id_);
