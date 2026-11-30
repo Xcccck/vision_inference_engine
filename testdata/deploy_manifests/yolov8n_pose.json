@@ -1,0 +1,43 @@
+{
+  "schema_version": "1.0",
+  "model_name": "yolov8n-pose",
+  "model_family": "yolov8",
+  "task": "pose",
+  "model_format": "onnx",
+  "num_classes": 1,
+  "input": {
+    "name": "images",
+    "shape": [1, 3, 640, 640],
+    "dtype": "fp32",
+    "layout": "nchw",
+    "color": "rgb",
+    "normalization": "scale_0_1",
+    "resize": "stretch",
+    "interpolation": "nearest"
+  },
+  "outputs": [
+    {
+      "name": "output0",
+      "shape": [1, 56, 8400],
+      "dtype": "fp32",
+      "semantic": "poses"
+    }
+  ],
+  "decoder": {
+    "protocol": "yolov8_pose_raw",
+    "box_format": "cxcywh",
+    "box_decode": "decoded_cxcywh",
+    "channel_axis": 1,
+    "scores_are_probabilities": true,
+    "box_channels": 4,
+    "reg_max": 16
+  },
+  "pose": {
+    "output_name": "output0",
+    "channel_axis": 1,
+    "keypoint_count": 17,
+    "keypoint_dimensions": 3,
+    "keypoint_layout": "xy_confidence",
+    "score_type": "probabilities"
+  }
+}

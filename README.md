@@ -226,15 +226,17 @@ std::future<vie::DetectionResult> fut = runtime.submit("det", image, options);
 | `vie_recognize_onnx <model.onnx>` | 识别候选与 `recognized` / `ambiguous` / `unknown` 判定 |
 | `vie_model_inspect <model.onnx> [--json --report F --manifest M --cpu --cuda]` | 一站式诊断：分析 → 识别 → Manifest → 真实 EP 执行 |
 | `vie_ort_profile_inspect` | 解析 ORT profiling trace，审计节点是否真的落在 CUDA EP |
-| `vie_deploy_verify --model M --manifest J --image PPM` | 单张真实图像跑通完整链路，输出 session / 检测 / 延迟 / profile JSON |
+| `vie_deploy_verify --model M --manifest J --image PPM [--mode all]` | 七类任务（Detection / Instance Segmentation / RT-DETR / Classification / OBB / Pose / Semantic Segmentation）部署验证：CPU、Strict CUDA、显式 CUDA→CPU fallback 独立执行，记录 placement 与任务专属数值比较，输出 schema 2.0 报告 |
 | `vie_semantic_verify --model M --image PPM` | 语义分割端到端校验，配合 `reference_infer.py` 做数值对照 |
 | `runtime_benchmark` / `real_model_benchmark` / `batch_benchmark` / `batch_aggregator_benchmark` / `multi_model_concurrency_benchmark` | 吞吐与并发基准 |
+
+`schema 2.0` 报告可用 `python3 tools/diagnostics/model_deployment/validate_model_deployment.py --deploy-reports <报告...>` 汇总七类任务；状态、退出码、任务指标、Manifest 要求与已知限制见 [docs/DEPLOYMENT_VERIFICATION.md](docs/DEPLOYMENT_VERIFICATION.md)。
 
 ## 测试
 
 ```bash
-ctest --test-dir build-ort --output-on-failure          # CPU + ORT：438 个用例
-ctest --test-dir build-ort-gpu --output-on-failure      # CUDA + ORT：542 个用例（540 通过；2 个并发用例在 CUDA 构建下跳过，2 个 Yolov8BatchCuda 用例显式禁用； 含 Phase 13/14/15 真实模型 CUDA Decoder E2E）
+ctest --test-dir build-ort --output-on-failure          # CPU + ORT：462 个用例
+ctest --test-dir build-ort-gpu --output-on-failure      # CUDA + ORT：566 个用例（564 通过；2 个并发用例在 CUDA 构建下跳过，2 个 Yolov8BatchCuda 用例显式禁用；含 Phase 13/14/15 真实模型 CUDA Decoder E2E 与 Phase 17 部署报告用例）
 ```
 
 缺 fixture 时真实模型用例走 `VIE_REQUIRE_MODEL` 跳过而不是失败，所以新 clone 直接 `ctest` 也是全绿 —— 但那意味着约 78 个用例根本没跑。要验证真实模型链路，先执行 `python3 tools/export_test_models.py`，跳过数应归零。

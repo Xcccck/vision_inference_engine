@@ -1,0 +1,40 @@
+{
+  "schema_version": "1.0",
+  "model_name": "yolov8n-obb",
+  "model_family": "yolov8",
+  "task": "obb",
+  "model_format": "onnx",
+  "num_classes": 15,
+  "input": {
+    "name": "images",
+    "shape": [1, 3, 1024, 1024],
+    "dtype": "fp32",
+    "layout": "nchw",
+    "color": "rgb",
+    "normalization": "scale_0_1",
+    "resize": "stretch",
+    "interpolation": "nearest"
+  },
+  "outputs": [
+    {
+      "name": "output0",
+      "shape": [1, 20, 21504],
+      "dtype": "fp32",
+      "semantic": "oriented_boxes"
+    }
+  ],
+  "decoder": {
+    "protocol": "yolov8_obb_raw",
+    "box_format": "cxcywh_angle",
+    "box_channels": 4,
+    "channel_axis": 1,
+    "scores_are_probabilities": true
+  },
+  "obb": {
+    "output_name": "output0",
+    "channel_axis": 1,
+    "angle_unit": "radian",
+    "angle_range": "[-pi/4,3pi/4]",
+    "score_type": "probabilities"
+  }
+}

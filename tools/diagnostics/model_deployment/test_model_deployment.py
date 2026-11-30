@@ -261,5 +261,236 @@ def test_real_opset20_strict_cuda_is_recorded_as_expected_failure():
         "cuda_ep_unsupported_op_would_fallback_to_cpu"
 
 
+# --------------------------------------------------------------------------- #
+#  Phase 17: seven-task schema 2.0 report aggregation
+# --------------------------------------------------------------------------- #
+def _mode(status="PASS", *, requested=True, classification="all_cuda", cpu_nodes=0,
+          cuda_nodes=600, total_nodes=600, session="PASS", error=""):
+    """One execution mode block shaped like vie_deploy_verify schema 2.0."""
+    executed = status in ("PASS", "WARN")
+    return {
+        "requested": requested, "supported": True, "executed": executed,
+        "status": status, "mode": "x", "strict_cuda": False,
+        "cpu_fallback_allowed": False, "device": "cuda", "execution_device": "cuda",
+        "session_create": {"status": session, "error": error},
+        "inference": {"status": status if executed else "NOT_RUN", "error": ""},
+        "placement": {
+            "audited": executed, "classification": classification,
+            "status": "PASS" if status == "PASS" else "NOT_RUN",
+            "cpu_nodes": cpu_nodes, "cuda_nodes": cuda_nodes, "other_nodes": 0,
+            "unknown_nodes": 0, "total_nodes": total_nodes,
+            "profile_complete": executed, "cpu_node_names":
+                [f"/cpu/node{i}" for i in range(cpu_nodes)],
+            "transfer_events": 0, "unique_node_names": 0, "profile_path": None,
+        },
+        "latency_ms": None, "profile_path": None, "result": {"kind": "none"},
+    }
+
+
+def _deploy_report(task="detection", *, cpu=None, strict=None, fallback=None,
+                   validation=None, manifest_critical=False, manifest_fields=(),
+                   summary_status="PASS", exit_code=0):
+    """A structurally valid schema 2.0 report; callers override what they test."""
+    if cpu is None:
+        cpu = _mode("PASS")
+    if strict is None:
+        strict = _mode("PASS")
+    if fallback is None:
+        fallback = _mode("PASS", classification="cpu_ep_fallback",
+                         cpu_nodes=6, cuda_nodes=531, total_nodes=537)
+    if validation is None:
+        validation = [{"status": "PASS", "category": "within_tolerance",
+                       "reference": "cpu", "candidate": "cuda_cpu_fallback",
+                       "comparator": "detection_iou", "comparable": True,
+                       "metrics": {}, "details": {}, "summary": "outputs agree"}]
+    return {
+        "schema_version": "2.0", "tool": "vie_deploy_verify", "task": task,
+        "protocol": "yolov8_detect_raw", "model": "model.onnx",
+        "manifest": "manifest.json", "input_signature": "x", "output_signature": "y",
+        "execution": {"cpu": cpu, "strict_cuda": strict, "cuda_cpu_fallback": fallback},
+        "validation": validation, "validation_status": "PASS",
+        "manifest_status": {"source": "user", "critical_unresolved": manifest_critical,
+                            "unresolved_fields": list(manifest_fields)},
+        "summary": {"status": summary_status, "exit_code": exit_code,
+                    "exit_code_name": "OK" if exit_code == 0 else "STRICT_CUDA_FAILED",
+                    "reason": ""},
+        "fatal_error": "",
+    }
+
+
+def test_deploy_report_problems_accepts_valid_report():
+    assert vmd.deploy_report_problems(_deploy_report()) == []
+
+
+def test_deploy_report_problems_flags_unsupported_schema():
+    report = _deploy_report()
+    report["schema_version"] = "1.0"
+    problems = vmd.deploy_report_problems(report)
+    assert any("schema_version" in p for p in problems)
+
+
+def test_deploy_report_problems_flags_missing_task():
+    report = _deploy_report()
+    del report["task"]
+    problems = vmd.deploy_report_problems(report)
+    assert any("task is missing" in p for p in problems)
+
+
+def test_deploy_report_problems_flags_missing_execution_fields():
+    report = _deploy_report()
+    del report["execution"]["strict_cuda"]["placement"]
+    report["execution"]["cpu"]["status"] = "SOMETHING"
+    problems = vmd.deploy_report_problems(report)
+    assert any("execution.strict_cuda.placement" in p for p in problems)
+    assert any("execution.cpu.status" in p for p in problems)
+
+
+def test_summarize_deploy_report_pass():
+    summary = vmd.summarize_deploy_report(_deploy_report())
+    assert summary["status"] == "PASS"
+    assert summary["execution"]["strict_cuda"]["status"] == "PASS"
+    assert summary["validation"]["status"] == "PASS"
+
+
+def test_summarize_deploy_report_strict_failure_not_masked_by_fallback():
+    strict = _mode("FAIL", session="FAIL", classification="cuda_ep_unsupported_op_would_fallback_to_cpu",
+                   cuda_nodes=0, total_nodes=0,
+                   error="session contains graph nodes assigned to the default CPU EP")
+    fallback = _mode("PASS", classification="cpu_ep_fallback",
+                     cpu_nodes=6, cuda_nodes=531, total_nodes=537)
+    report = _deploy_report(strict=strict, fallback=fallback,
+                            summary_status="FAIL", exit_code=7)
+    summary = vmd.summarize_deploy_report(report)
+    assert summary["status"] == "FAIL"
+    assert any("does not mask" in reason for reason in summary["reasons"])
+
+
+def test_summarize_deploy_report_strict_cpu_ep_nodes_fail():
+    strict = _mode("PASS", classification="cpu_ep_fallback",
+                   cpu_nodes=2, cuda_nodes=10, total_nodes=12)
+    summary = vmd.summarize_deploy_report(_deploy_report(strict=strict))
+    assert summary["status"] == "FAIL"
+    assert any("CPU EP node" in reason for reason in summary["reasons"])
+
+
+def test_summarize_deploy_report_validation_failure():
+    validation = [{"status": "FAIL", "category": "mismatch", "reference": "cpu",
+                   "candidate": "cuda_cpu_fallback", "comparable": True,
+                   "summary": "matched detections come from different query indices"}]
+    summary = vmd.summarize_deploy_report(_deploy_report(validation=validation))
+    assert summary["status"] == "FAIL"
+    assert any("comparison failed" in reason for reason in summary["reasons"])
+
+
+def test_summarize_deploy_report_warn_is_not_pass():
+    validation = [{"status": "WARN", "category": "semantic_difference", "reference": "cpu",
+                   "candidate": "cuda_cpu_fallback", "comparable": True,
+                   "summary": "only 97% of pixels agree"}]
+    summary = vmd.summarize_deploy_report(_deploy_report(validation=validation,
+                                                         summary_status="WARN"))
+    assert summary["status"] == "WARN"
+    assert summary["status"] != "PASS"
+
+
+def test_summarize_deploy_report_not_run_never_pass():
+    strict = _mode("NOT_RUN", session="NOT_RUN", classification="profile_missing",
+                   cuda_nodes=0, total_nodes=0)
+    report = _deploy_report(strict=strict, summary_status="NOT_RUN", exit_code=11)
+    summary = vmd.summarize_deploy_report(report)
+    assert summary["status"] == "NOT_RUN"
+    assert summary["status"] != "PASS"
+
+
+def test_summarize_deploy_report_manifest_unresolved():
+    report = _deploy_report(manifest_critical=True,
+                            manifest_fields=["decoder.box_channels", "input.color"])
+    summary = vmd.summarize_deploy_report(report)
+    assert summary["status"] == "FAIL"
+    assert any("manifest critical" in reason for reason in summary["reasons"])
+
+
+def test_aggregate_deploy_missing_report_file_fails(tmp_path):
+    aggregate = vmd.build_deploy_aggregate([str(tmp_path / "absent.json")], ["detection"])
+    assert aggregate["summary"]["status"] == "FAIL"
+    assert "not found" in aggregate["summary"]["reason"] or \
+        "invalid" in aggregate["summary"]["reason"]
+
+
+def test_aggregate_deploy_bad_json_fails(tmp_path):
+    path = tmp_path / "broken.json"
+    path.write_text("{not json")
+    aggregate = vmd.build_deploy_aggregate([str(path)], ["detection"])
+    assert aggregate["summary"]["status"] == "FAIL"
+    assert "invalid JSON" in aggregate["invalid_reports"][0]["reasons"][0]
+
+
+def test_aggregate_deploy_seven_tasks_pass(tmp_path):
+    paths = []
+    for task in vmd.DEPLOY_TASKS:
+        path = tmp_path / f"{task}.json"
+        path.write_text(json.dumps(_deploy_report(task)))
+        paths.append(str(path))
+    aggregate = vmd.build_deploy_aggregate(paths)
+    assert aggregate["summary"]["status"] == "PASS"
+    assert aggregate["counts"]["PASS"] == len(vmd.DEPLOY_TASKS)
+    assert aggregate["summary"]["task_statuses"]["rtdetr_detection"] == "PASS"
+
+
+def test_aggregate_deploy_missing_task_is_not_run(tmp_path):
+    paths = []
+    for task in vmd.DEPLOY_TASKS:
+        if task == "pose":
+            continue
+        path = tmp_path / f"{task}.json"
+        path.write_text(json.dumps(_deploy_report(task)))
+        paths.append(str(path))
+    aggregate = vmd.build_deploy_aggregate(paths)
+    assert aggregate["summary"]["task_statuses"]["pose"] == "NOT_RUN"
+    assert aggregate["summary"]["status"] == "NOT_RUN"
+    assert aggregate["summary"]["status"] != "PASS"
+
+
+def test_aggregate_deploy_unsupported_is_not_pass(tmp_path):
+    strict = _mode("UNSUPPORTED", session="NOT_RUN", classification="profile_missing",
+                   cuda_nodes=0, total_nodes=0)
+    path = tmp_path / "detection.json"
+    path.write_text(json.dumps(_deploy_report(strict=strict, summary_status="UNSUPPORTED",
+                                              exit_code=10)))
+    aggregate = vmd.build_deploy_aggregate([str(path)], ["detection"])
+    assert aggregate["summary"]["status"] == "UNSUPPORTED"
+    assert aggregate["summary"]["status"] != "PASS"
+
+
+def test_deploy_aggregate_cli_failure_exit(tmp_path):
+    good = tmp_path / "detection.json"
+    good.write_text(json.dumps(_deploy_report("detection")))
+    bad = json.loads(json.dumps(_deploy_report("obb")))
+    bad["schema_version"] = "9.9"
+    bad_path = tmp_path / "obb.json"
+    bad_path.write_text(json.dumps(bad))
+    out = tmp_path / "aggregate.json"
+    proc = subprocess.run(
+        [sys.executable, VALIDATE, "--deploy-reports", str(good), str(bad_path),
+         "--expect-tasks", "detection,obb", "--report", str(out)],
+        capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    data = json.loads(out.read_text())
+    assert data["summary"]["status"] == "FAIL"
+    assert data["tasks"]["detection"]["status"] == "PASS"
+    assert data["tasks"]["obb"]["status"] == "FAIL"
+
+
+def test_deploy_aggregate_cli_pass_exit(tmp_path):
+    path = tmp_path / "detection.json"
+    path.write_text(json.dumps(_deploy_report("detection")))
+    out = tmp_path / "aggregate.json"
+    proc = subprocess.run(
+        [sys.executable, VALIDATE, "--deploy-reports", str(path),
+         "--expect-tasks", "detection", "--report", str(out)],
+        capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert json.loads(out.read_text())["summary"]["status"] == "PASS"
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))

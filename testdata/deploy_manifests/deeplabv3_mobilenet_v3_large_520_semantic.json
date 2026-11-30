@@ -1,0 +1,36 @@
+{
+  "schema_version": "1.0",
+  "model_name": "deeplabv3_mobilenet_v3_large",
+  "model_family": "deeplabv3",
+  "task": "semantic_segmentation",
+  "model_format": "onnx",
+  "num_classes": 21,
+  "input": {
+    "name": "image",
+    "shape": [1, 3, 520, 520],
+    "dtype": "fp32",
+    "layout": "nchw",
+    "color": "rgb",
+    "normalization": "scale_0_1",
+    "resize": "stretch",
+    "interpolation": "bilinear"
+  },
+  "outputs": [
+    {
+      "name": "out",
+      "shape": [1, 21, 520, 520],
+      "dtype": "fp32",
+      "semantic": "semantic_logits"
+    }
+  ],
+  "decoder": {
+    "protocol": "deeplabv3_semantic_seg_raw"
+  },
+  "semantic_segmentation": {
+    "output_name": "out",
+    "channel_axis": 1,
+    "logits_semantics": "per_pixel_class_logits",
+    "output_interpolation": "bilinear",
+    "class_id_interpolation": "nearest"
+  }
+}

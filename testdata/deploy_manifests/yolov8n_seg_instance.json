@@ -1,0 +1,62 @@
+{
+  "schema_version": "1.0",
+  "model_name": "yolov8n-seg",
+  "model_family": "yolov8",
+  "task": "segmentation",
+  "model_format": "onnx",
+  "num_classes": 80,
+  "input": {
+    "name": "images",
+    "shape": [1, 3, 640, 640],
+    "dtype": "fp32",
+    "layout": "nchw",
+    "color": "rgb",
+    "normalization": "scale_0_1",
+    "resize": "letterbox",
+    "interpolation": "bilinear",
+    "padding_value": 114.0
+  },
+  "outputs": [
+    {
+      "name": "output0",
+      "shape": [1, 116, 8400],
+      "dtype": "fp32",
+      "semantic": "cxcywh_class_probabilities_mask_coefficients"
+    },
+    {
+      "name": "output1",
+      "shape": [1, 32, 160, 160],
+      "dtype": "fp32",
+      "layout": "nchw",
+      "semantic": "mask_prototypes"
+    }
+  ],
+  "decoder": {
+    "protocol": "yolov8_seg_raw",
+    "box_format": "cxcywh",
+    "box_decode": "decoded_cxcywh",
+    "class_selection": "best_class",
+    "scores_are_probabilities": true,
+    "box_channels": 4,
+    "channel_axis": 1
+  },
+  "nms": {
+    "enabled": true,
+    "confidence_threshold": 0.25,
+    "iou_threshold": 0.45,
+    "max_detections": 20,
+    "pre_nms_top_k": 300,
+    "class_aware": true
+  },
+  "segmentation": {
+    "mask_channels": 32,
+    "prototype_name": "output1",
+    "prototype_layout": "nchw",
+    "prototype_channel_axis": 1,
+    "prototype_height": 160,
+    "prototype_width": 160,
+    "mask_coefficient_activation": "none",
+    "prototype_activation": "model_output_features",
+    "has_objectness": false
+  }
+}

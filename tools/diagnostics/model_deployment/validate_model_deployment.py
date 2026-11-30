@@ -16,6 +16,15 @@ auditable pipeline for a single ONNX model:
   7. full-pipeline latency (native VIE verifier, three chains)
   8. a JSON deployment report with an explicit overall verdict
 
+Phase 17 adds a second mode: --deploy-reports consumes one or more
+vie_deploy_verify schema 2.0 reports (one per deployment task) and
+aggregates the seven deployment tasks. CPU, strict CUDA and the explicitly
+allowed CUDA->CPU fallback stay separate; a strict failure is never masked
+by a passing fallback; NOT_RUN and UNSUPPORTED never become PASS; a strict
+placement containing any CPU EP node fails. Schema version, task, missing
+fields, manifest unresolved fields, exit codes and numerical verdicts are
+all checked, and every aggregation rule is unit-tested without a GPU.
+
 Hard rules enforced here (Phase 9.3.4 section 2 / 15):
   * No CUDA provider placement is ever inferred from the CPU-only python ORT.
     Every placement number comes from the project's GPU ORT via the native
@@ -38,6 +47,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import glob
 import hashlib
 import json
 import math
@@ -54,6 +64,17 @@ PASS = "PASS"
 FAIL = "FAIL"
 NOT_RUN = "NOT_RUN"
 UNSUPPORTED = "UNSUPPORTED"
+
+DEPLOY_SCHEMA_VERSION = "2.0"
+SUPPORTED_DEPLOY_SCHEMAS = (DEPLOY_SCHEMA_VERSION,)
+DEPLOY_TASKS = ("detection", "instance_segmentation", "rtdetr_detection",
+                "classification", "obb", "pose", "semantic_segmentation")
+DEPLOY_MODES = ("cpu", "strict_cuda", "cuda_cpu_fallback")
+DEPLOY_STATUSES = (PASS, "WARN", FAIL, NOT_RUN, UNSUPPORTED)
+# A completed WARN did not meet the exact tolerance, so it never folds into
+# PASS. UNSUPPORTED outranks NOT_RUN as a label (an explicit environment limit
+# explains more than silence), but neither may ever be upgraded.
+_STATUS_RANK = {PASS: 0, "WARN": 1, NOT_RUN: 2, UNSUPPORTED: 3, FAIL: 4}
 
 # Default numeric tolerance for CPU equivalence (section 5.2). Not widened per
 # model; a different tolerance must be justified in the report.
@@ -421,6 +442,422 @@ def write_report(path: str, report: dict, overwrite: bool) -> None:
 
 
 # --------------------------------------------------------------------------- #
+#  Phase 17: vie_deploy_verify schema 2.0 report aggregation
+# --------------------------------------------------------------------------- #
+def worst_status(current: str, candidate: str) -> str:
+    """Fold two deploy statuses. FAIL dominates; PASS only when both are PASS."""
+    return candidate if _STATUS_RANK.get(candidate, 4) > _STATUS_RANK.get(current, 4) else current
+
+
+def deploy_report_problems(report) -> list:
+    """Schema/structural problems of one vie_deploy_verify schema 2.0 report.
+
+    An empty list means the report can be trusted as evidence. Any problem is
+    a hard failure of that report, never a downgrade to a warning.
+    """
+    if not isinstance(report, dict):
+        return ["report is not a JSON object"]
+    problems = []
+    schema = report.get("schema_version")
+    if schema not in SUPPORTED_DEPLOY_SCHEMAS:
+        problems.append(f"unsupported schema_version: {schema!r} (expected {DEPLOY_SCHEMA_VERSION})")
+    if report.get("tool") != "vie_deploy_verify":
+        problems.append(f"tool is not vie_deploy_verify: {report.get('tool')!r}")
+    task = report.get("task")
+    if task not in DEPLOY_TASKS:
+        problems.append(f"task is missing or unknown: {task!r}")
+    for key in ("model", "manifest", "execution", "validation", "summary", "manifest_status"):
+        if key not in report:
+            problems.append(f"missing top-level field: {key}")
+    execution = report.get("execution")
+    if not isinstance(execution, dict):
+        problems.append("execution is not an object")
+        execution = {}
+    for mode in DEPLOY_MODES:
+        block = execution.get(mode)
+        if not isinstance(block, dict):
+            problems.append(f"missing execution mode block: {mode}")
+            continue
+        for key in ("requested", "status", "session_create", "inference", "placement"):
+            if key not in block:
+                problems.append(f"missing execution.{mode}.{key}")
+        status = block.get("status")
+        if status not in DEPLOY_STATUSES:
+            problems.append(f"execution.{mode}.status is not a deploy status: {status!r}")
+        if not isinstance(block.get("requested"), bool):
+            problems.append(f"execution.{mode}.requested is not a boolean: {block.get('requested')!r}")
+    if not isinstance(report.get("validation"), list):
+        problems.append("validation is not an array")
+    summary = report.get("summary")
+    if not isinstance(summary, dict):
+        problems.append("summary is not an object")
+    else:
+        if summary.get("status") not in DEPLOY_STATUSES:
+            problems.append(f"summary.status is not a deploy status: {summary.get('status')!r}")
+        if not isinstance(summary.get("exit_code"), int):
+            problems.append(f"summary.exit_code is not an integer: {summary.get('exit_code')!r}")
+    manifest_status = report.get("manifest_status")
+    if not isinstance(manifest_status, dict):
+        problems.append("manifest_status is missing or not an object")
+    elif not isinstance(manifest_status.get("critical_unresolved"), bool):
+        problems.append("manifest_status.critical_unresolved is not a boolean")
+    return problems
+
+
+def _summarize_mode(block) -> dict:
+    block = block if isinstance(block, dict) else {}
+    placement = block.get("placement") if isinstance(block.get("placement"), dict) else {}
+    session = block.get("session_create") if isinstance(block.get("session_create"), dict) else {}
+    inference = block.get("inference") if isinstance(block.get("inference"), dict) else {}
+    return {
+        "requested": bool(block.get("requested")),
+        "supported": block.get("supported"),
+        "executed": bool(block.get("executed")),
+        "status": block.get("status", NOT_RUN),
+        "session_status": session.get("status", NOT_RUN),
+        "session_error": session.get("error", ""),
+        "inference_status": inference.get("status", NOT_RUN),
+        "placement_status": placement.get("status", NOT_RUN),
+        "placement_classification": placement.get("classification", "profile_missing"),
+        "placement_audited": bool(placement.get("audited")),
+        "profile_complete": bool(placement.get("profile_complete")),
+        "cpu_nodes": int(placement.get("cpu_nodes") or 0),
+        "cuda_nodes": int(placement.get("cuda_nodes") or 0),
+        "other_nodes": int(placement.get("other_nodes") or 0),
+        "unknown_nodes": int(placement.get("unknown_nodes") or 0),
+        "total_nodes": int(placement.get("total_nodes") or 0),
+        "cpu_node_names": list(placement.get("cpu_node_names") or []),
+    }
+
+
+def _summarize_validation(entries) -> dict:
+    summary = {"entries": 0, "status": NOT_RUN, "pairs": [],
+               "failures": [], "warnings": [], "not_comparable": []}
+    if not isinstance(entries, list):
+        summary["failures"].append("validation is not an array")
+        summary["status"] = FAIL
+        return summary
+    worst = None
+    for entry in entries:
+        if not isinstance(entry, dict):
+            summary["failures"].append("validation entry is not an object")
+            worst = FAIL if worst is None else worst_status(worst, FAIL)
+            continue
+        summary["entries"] += 1
+        status = entry.get("status", NOT_RUN)
+        pair = f"{entry.get('reference', '?')}->{entry.get('candidate', '?')}"
+        comparable = entry.get("comparable")
+        detail = entry.get("summary", "")
+        summary["pairs"].append({"pair": pair, "status": status,
+                                 "category": entry.get("category"),
+                                 "comparator": entry.get("comparator"),
+                                 "comparable": comparable, "summary": detail})
+        worst = status if worst is None else worst_status(worst, status)
+        if status == FAIL:
+            summary["failures"].append(f"{pair} comparison failed: {detail}".strip())
+        elif status == "WARN":
+            summary["warnings"].append(f"{pair} comparison warned: {detail}".strip())
+        elif status in (NOT_RUN, UNSUPPORTED) or comparable is False:
+            summary["not_comparable"].append(f"{pair} comparison not comparable: {detail}".strip())
+    if worst is not None:
+        summary["status"] = worst
+    return summary
+
+
+def summarize_deploy_report(report, path: str = "") -> dict:
+    """Evidence-based verdict for one schema 2.0 report.
+
+    The verdict is recomputed from the per-mode execution blocks, the strict
+    placement audit, the manifest status and the validation entries; the
+    report's own summary is recorded but never trusted over the evidence.
+    """
+    problems = deploy_report_problems(report)
+    report = report if isinstance(report, dict) else {}
+    summary_block = report.get("summary") if isinstance(report.get("summary"), dict) else {}
+    manifest_status = (report.get("manifest_status")
+                       if isinstance(report.get("manifest_status"), dict) else {})
+    execution = report.get("execution") if isinstance(report.get("execution"), dict) else {}
+    modes = {mode: _summarize_mode(execution.get(mode)) for mode in DEPLOY_MODES}
+    validation = _summarize_validation(report.get("validation"))
+
+    reasons = list(problems)
+    level = FAIL if problems else PASS
+
+    def bump(status, reason=None):
+        nonlocal level
+        level = worst_status(level, status)
+        if reason and reason not in reasons:
+            reasons.append(reason)
+
+    manifest_unresolved = list(manifest_status.get("unresolved_fields") or [])
+    if manifest_status.get("critical_unresolved"):
+        detail = ", ".join(manifest_unresolved) if manifest_unresolved else "unknown"
+        bump(FAIL, f"manifest critical fields unresolved: {detail}")
+
+    labels = {"cpu": "CPU", "strict_cuda": "strict CUDA",
+              "cuda_cpu_fallback": "CUDA->CPU fallback"}
+    for mode in DEPLOY_MODES:
+        block = modes[mode]
+        if not block["requested"]:
+            continue
+        status = block["status"]
+        if status == FAIL:
+            detail = block["session_error"] or "no session error recorded"
+            bump(FAIL, f"{labels[mode]} execution failed: {detail}")
+        elif status == UNSUPPORTED:
+            bump(UNSUPPORTED, f"{labels[mode]} is unsupported in this environment")
+        elif status == NOT_RUN:
+            bump(NOT_RUN, f"{labels[mode]} was requested but not executed")
+        elif status == "WARN":
+            bump("WARN", f"{labels[mode]} completed with warnings")
+
+    strict = modes["strict_cuda"]
+    if strict["requested"]:
+        classification = strict["placement_classification"]
+        if strict["cpu_nodes"] > 0:
+            names = ", ".join(strict["cpu_node_names"][:5]) or "unnamed"
+            bump(FAIL, f"strict CUDA placement contains {strict['cpu_nodes']} CPU EP "
+                       f"node(s): {names}")
+        if classification in ("cpu_ep_fallback", "mixed"):
+            bump(FAIL, f"strict CUDA placement classified {classification}")
+        elif classification in ("profile_missing", "profile_unreadable",
+                                "inconclusive_unattributed", "unattributable",
+                                "not_applicable") and strict["status"] == PASS:
+            bump("WARN", f"strict CUDA placement is {classification}; "
+                         "GPU-only placement not certified")
+
+    fallback = modes["cuda_cpu_fallback"]
+    if fallback["requested"] and fallback["status"] == FAIL:
+        bump(FAIL, "CUDA->CPU fallback execution failed")
+    if strict["requested"] and strict["status"] == FAIL and fallback["status"] == PASS:
+        bump(FAIL, "fallback success does not mask the strict CUDA failure")
+
+    if validation["entries"] == 0:
+        if any(modes[m]["requested"] and modes[m]["status"] in (PASS, "WARN")
+               for m in DEPLOY_MODES):
+            bump(NOT_RUN, "no numerical comparison was recorded")
+    else:
+        bump(validation["status"])
+        for message in validation["failures"] + validation["warnings"]:
+            if message not in reasons:
+                reasons.append(message)
+
+    if report.get("fatal_error"):
+        bump(FAIL, "fatal error: " + str(report["fatal_error"]))
+
+    reported_exit = summary_block.get("exit_code")
+    if isinstance(reported_exit, int) and reported_exit != 0 and level == PASS:
+        bump(FAIL, f"report exit_code {reported_exit} is nonzero but every recorded check passed")
+
+    placement = {
+        "strict_classification": strict["placement_classification"],
+        "strict_cpu_nodes": strict["cpu_nodes"],
+        "strict_cuda_nodes": strict["cuda_nodes"],
+        "strict_total_nodes": strict["total_nodes"],
+        "strict_cpu_node_names": strict["cpu_node_names"],
+        "fallback_classification": fallback["placement_classification"],
+        "fallback_cpu_nodes": fallback["cpu_nodes"],
+        "fallback_cuda_nodes": fallback["cuda_nodes"],
+    }
+    return {
+        "path": os.path.abspath(path) if path else None,
+        "tool": report.get("tool"),
+        "schema_version": report.get("schema_version"),
+        "task": report.get("task"),
+        "protocol": report.get("protocol"),
+        "model": report.get("model"),
+        "manifest": report.get("manifest"),
+        "input_signature": report.get("input_signature"),
+        "output_signature": report.get("output_signature"),
+        "status": level,
+        "reported_status": summary_block.get("status"),
+        "reported_exit_code": reported_exit,
+        "reported_exit_code_name": summary_block.get("exit_code_name"),
+        "reported_reason": summary_block.get("reason", ""),
+        "reasons": reasons,
+        "problems": problems,
+        "manifest_status": {
+            "source": manifest_status.get("source"),
+            "critical_unresolved": bool(manifest_status.get("critical_unresolved")),
+            "unresolved_fields": manifest_unresolved,
+        },
+        "execution": modes,
+        "validation": validation,
+        "placement": placement,
+    }
+
+
+def load_deploy_report(path: str):
+    """Return (report, error). Unreadable/invalid JSON is an error, not NOT_RUN."""
+    try:
+        with open(path, "r") as handle:
+            return json.load(handle), None
+    except FileNotFoundError:
+        return None, "report file not found"
+    except json.JSONDecodeError as error:
+        return None, f"invalid JSON: {error}"
+    except OSError as error:
+        return None, f"cannot read report: {error}"
+
+
+def expand_report_paths(entries) -> list:
+    """Expand directories and glob patterns, preserving order and dropping duplicates."""
+    paths = []
+    for entry in entries:
+        if os.path.isdir(entry):
+            paths.extend(sorted(glob.glob(os.path.join(entry, "*.json"))))
+        elif glob.has_magic(entry):
+            paths.extend(sorted(glob.glob(entry)))
+        else:
+            paths.append(entry)
+    seen, unique = set(), []
+    for path in paths:
+        key = os.path.abspath(path)
+        if key not in seen:
+            seen.add(key)
+            unique.append(path)
+    return unique
+
+
+def _invalid_deploy_entry(path: str, error: str) -> dict:
+    return {
+        "path": os.path.abspath(path), "tool": None, "schema_version": None,
+        "task": None, "protocol": None, "model": None, "manifest": None,
+        "input_signature": None, "output_signature": None,
+        "status": FAIL, "reported_status": None, "reported_exit_code": None,
+        "reported_exit_code_name": None, "reported_reason": "",
+        "reasons": [error], "problems": [error], "manifest_status": {},
+        "execution": {},
+        "validation": {"entries": 0, "status": NOT_RUN, "pairs": [],
+                       "failures": [], "warnings": [], "not_comparable": []},
+        "placement": {},
+    }
+
+
+def aggregate_deploy_summaries(entries, expect_tasks=None) -> dict:
+    """Fold per-report summaries into one seven-task deployment verdict.
+
+    A task with no report is NOT_RUN (never PASS). Any invalid report is a
+    FAIL. Overall status is the worst task status, so a strict failure cannot
+    be hidden by a passing fallback or by another task passing.
+    """
+    expect = list(expect_tasks) if expect_tasks else list(DEPLOY_TASKS)
+    grouped, invalid = {}, []
+    for entry in entries:
+        task = entry.get("task")
+        if task in DEPLOY_TASKS:
+            grouped.setdefault(task, []).append(entry)
+        else:
+            invalid.append(entry)
+
+    tasks, overall = {}, PASS
+    for task in expect:
+        group = grouped.get(task, [])
+        if not group:
+            tasks[task] = {"status": NOT_RUN, "report_count": 0,
+                           "reason": "no report supplied for this task", "reports": []}
+            overall = worst_status(overall, NOT_RUN)
+            continue
+        status = PASS
+        for entry in group:
+            status = worst_status(status, entry["status"])
+        tasks[task] = {
+            "status": status, "report_count": len(group),
+            "duplicate_reports": len(group) > 1,
+            "reports": [{"path": e["path"], "status": e["status"],
+                         "exit_code": e.get("reported_exit_code"),
+                         "placement": e.get("placement")} for e in group],
+        }
+        overall = worst_status(overall, status)
+
+    for task, group in grouped.items():
+        if task in expect:
+            continue
+        status = PASS
+        for entry in group:
+            status = worst_status(status, entry["status"])
+        tasks[task] = {"status": status, "report_count": len(group),
+                       "unexpected_task": True,
+                       "reports": [{"path": e["path"], "status": e["status"]}
+                                   for e in group]}
+        overall = worst_status(overall, status)
+
+    for entry in invalid:
+        overall = worst_status(overall, FAIL)
+
+    counts = {status: 0 for status in DEPLOY_STATUSES}
+    for info in tasks.values():
+        counts[info["status"]] = counts.get(info["status"], 0) + 1
+
+    statuses = {task: info["status"] for task, info in tasks.items()}
+    failing = sorted(t for t, s in statuses.items() if s == FAIL)
+    unsupported = sorted(t for t, s in statuses.items() if s == UNSUPPORTED)
+    not_run = sorted(t for t, s in statuses.items() if s == NOT_RUN)
+    warned = sorted(t for t, s in statuses.items() if s == "WARN")
+    if failing:
+        reason = "failing tasks: " + ", ".join(failing)
+    elif invalid:
+        reason = "unreadable or invalid report(s): " + ", ".join(
+            e["path"] or "<unknown>" for e in invalid)
+    elif unsupported:
+        reason = "unsupported tasks: " + ", ".join(unsupported)
+    elif not_run:
+        reason = "tasks without a report: " + ", ".join(not_run)
+    elif warned:
+        reason = "tasks completed with warnings: " + ", ".join(warned)
+    else:
+        reason = "all expected tasks passed"
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "deploy_schema_version": DEPLOY_SCHEMA_VERSION,
+        "generated_at_utc": _dt.datetime.utcnow().isoformat() + "Z",
+        "expected_tasks": expect,
+        "tasks": tasks,
+        "reports": entries,
+        "invalid_reports": [{"path": e["path"], "reasons": e["reasons"]} for e in invalid],
+        "counts": {"reports": len(entries), **counts},
+        "summary": {"status": overall, "task_statuses": statuses, "reason": reason},
+    }
+
+
+def build_deploy_aggregate(report_paths, expect_tasks=None) -> dict:
+    entries = []
+    for path in report_paths:
+        report, error = load_deploy_report(path)
+        entries.append(_invalid_deploy_entry(path, error) if error
+                       else summarize_deploy_report(report, path))
+    return aggregate_deploy_summaries(entries, expect_tasks)
+
+
+def run_deploy_aggregate(args) -> int:
+    """CLI entry for --deploy-reports: aggregate, write, and exit 0 only on PASS."""
+    expect = [task.strip() for task in (args.expect_tasks or "").split(",") if task.strip()]
+    unknown = [task for task in expect if task not in DEPLOY_TASKS]
+    if unknown:
+        print("error: unknown --expect-tasks entries: " + ", ".join(unknown), file=sys.stderr)
+        return 2
+    paths = expand_report_paths(args.deploy_reports)
+    if not paths:
+        print("error: --deploy-reports matched no files", file=sys.stderr)
+        return 2
+    aggregate = build_deploy_aggregate(paths, expect)
+    os.makedirs(os.path.dirname(os.path.abspath(args.report)), exist_ok=True)
+    try:
+        write_report(args.report, aggregate, args.overwrite)
+    except FileExistsError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    print(json.dumps({"overall_status": aggregate["summary"]["status"],
+                      "task_statuses": aggregate["summary"]["task_statuses"],
+                      "reason": aggregate["summary"]["reason"],
+                      "reports": len(paths),
+                      "report": os.path.abspath(args.report)},
+                     indent=2, sort_keys=True))
+    return 0 if aggregate["summary"]["status"] == PASS else 1
+
+
+# --------------------------------------------------------------------------- #
 #  Pipeline
 # --------------------------------------------------------------------------- #
 def build_letterboxed_input(image_path: str, size: int = 640, pad: int = 114):
@@ -535,7 +972,8 @@ def main(argv=None) -> int:
         os.path.dirname(os.path.abspath(__file__)))))
     parser = argparse.ArgumentParser(
         description="Validate an ONNX model for a target deployment device and write a report.")
-    parser.add_argument("--model", required=True, help="original ONNX model (never modified)")
+    parser.add_argument("--model", help="original ONNX model (never modified); required "
+                                        "unless --deploy-reports is used")
     parser.add_argument("--converted-model", help="already-converted ONNX model to validate")
     parser.add_argument("--run-conversion", action="store_true",
                         help="perform an explicit opset conversion first (into --workdir)")
@@ -555,7 +993,18 @@ def main(argv=None) -> int:
     parser.add_argument("--skip-numerical", action="store_true")
     parser.add_argument("--skip-placement", action="store_true")
     parser.add_argument("--skip-performance", action="store_true")
+    parser.add_argument("--deploy-reports", nargs="+", metavar="REPORT",
+                        help="aggregate vie_deploy_verify schema 2.0 reports instead of "
+                             "validating a model; accepts files, directories or globs")
+    parser.add_argument("--expect-tasks", default=",".join(DEPLOY_TASKS),
+                        help="comma-separated tasks that must each have a report "
+                             "(default: all seven deployment tasks)")
     args = parser.parse_args(argv)
+
+    if args.deploy_reports:
+        return run_deploy_aggregate(args)
+    if not args.model:
+        parser.error("--model is required unless --deploy-reports is used")
 
     os.makedirs(args.workdir, exist_ok=True)
     limitations = []

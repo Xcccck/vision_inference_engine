@@ -98,6 +98,8 @@ add_library(vie
   src/model/manifest.cpp
   src/model/manifest_validator.cpp
   src/model/model_inspection.cpp
+  src/deploy/deployment_report.cpp
+  src/deploy/deployment_compare.cpp
   src/backend/backend_registry.cpp
   src/backend/mock_backend.cpp
   src/decoder/decoder_registry.cpp
@@ -267,8 +269,10 @@ if(VIE_BUILD_TESTS)
     tests/test_async_lifecycle_audit.cpp
     tests/test_execution_scheduling.cpp
     tests/test_ort_profile_parser.cpp
+    tests/test_deployment_report.cpp
   )
-  target_link_libraries(vie_tests PRIVATE vie::vie GTest::gtest GTest::gtest_main)
+  target_link_libraries(vie_tests PRIVATE vie::vie GTest::gtest GTest::gtest_main
+                        nlohmann_json::nlohmann_json)
   target_compile_options(vie_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
   target_compile_definitions(vie_tests PRIVATE VIE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
   if(VIE_ENABLE_OPENCV)
