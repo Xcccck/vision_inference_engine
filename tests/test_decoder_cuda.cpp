@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <fstream>
 #include <tuple>
 #include <vector>
@@ -45,6 +46,29 @@ vie::DecoderConfig config_for(int classes) {
   config.max_detections = 100;
   config.pre_nms_top_k = 1000;
   return config;
+}
+
+struct CpuCudaDetection {
+  vie::DetectionResult cpu;
+  vie::DetectionResult gpu;
+};
+
+CpuCudaDetection run_detection_case(const std::vector<float>& values, int classes,
+                                    const vie::DecoderConfig& config, const vie::GeometryTransform& geometry) {
+  const vie::DeviceContext cpu_context;
+  const vie::DeviceContext gpu_context(vie::DeviceType::Cuda, 0);
+  const std::int64_t predictions = static_cast<std::int64_t>(values.size()) / (4 + classes);
+  const std::vector<std::int64_t> shape{1, 4 + classes, predictions};
+  const vie::Tensor host = vie::Tensor::from_host(cpu_context, vie::DataType::Fp32, shape, values.data(),
+                                                 values.size() * sizeof(float));
+  vie::DecoderInput input;
+  input.geometry = geometry;
+  input.outputs.emplace("predictions", host);
+  const vie::DetectionBatch cpu_batch = vie::YoloV8DetectionDecoder{}.decode_batch(input, config, cpu_context);
+  input.outputs.clear();
+  input.outputs.emplace("predictions", host.to(gpu_context));
+  const vie::DetectionBatch gpu_batch = vie::YoloV8DetectionDecoder{}.decode_batch(input, config, gpu_context);
+  return CpuCudaDetection{cpu_batch.results[0], gpu_batch.results[0]};
 }
 
 }  // namespace
@@ -141,6 +165,145 @@ TEST(YoloV8DecoderCuda, MatchesCpuOnSyntheticPredictions) {
   cudaPointerAttributes attributes{};
   cuda_check(cudaPointerGetAttributes(&attributes, device.device_data()));
   EXPECT_EQ(attributes.type, cudaMemoryTypeDevice);
+}
+
+TEST(YoloV8DecoderCuda, CoversEmptyThresholdTiesIouAndCoordinateBounds) {
+  constexpr int kClasses = 2;
+  constexpr int kPredictions = 16;
+  const auto blank = [] {
+    return std::vector<float>(static_cast<std::size_t>(4 + kClasses) * kPredictions, 0.f);
+  };
+  const auto set_box = [](std::vector<float>& values, int prediction, float cx, float cy, float width, float height) {
+    values[static_cast<std::size_t>(prediction)] = cx;
+    values[static_cast<std::size_t>(kPredictions + prediction)] = cy;
+    values[static_cast<std::size_t>(2 * kPredictions + prediction)] = width;
+    values[static_cast<std::size_t>(3 * kPredictions + prediction)] = height;
+  };
+  const auto set_score = [](std::vector<float>& values, int prediction, int cls, float score) {
+    values[static_cast<std::size_t>((4 + cls) * kPredictions + prediction)] = score;
+  };
+  const auto expect_same = [](const CpuCudaDetection& result, std::size_t raw_elements) {
+    ASSERT_EQ(result.cpu.detections.size(), result.gpu.detections.size());
+    EXPECT_EQ(result.cpu.candidates_before_nms, result.gpu.candidates_before_nms);
+    EXPECT_EQ(result.cpu.d2h_bytes, 0u);
+    const std::size_t kept_indices = result.gpu.nms_applied ? result.gpu.detections.size() * 4u : 0u;
+    EXPECT_EQ(result.gpu.d2h_bytes,
+              static_cast<std::size_t>(result.gpu.candidates_before_nms) * 48u + kept_indices);
+    EXPECT_LT(result.gpu.d2h_bytes, raw_elements * sizeof(float));
+    for (std::size_t i = 0; i < result.cpu.detections.size(); ++i) {
+      EXPECT_EQ(result.cpu.detections[i].class_id, result.gpu.detections[i].class_id);
+      EXPECT_FLOAT_EQ(result.cpu.detections[i].confidence, result.gpu.detections[i].confidence);
+      EXPECT_NEAR(result.cpu.detections[i].box.x1, result.gpu.detections[i].box.x1, 1e-4f);
+      EXPECT_NEAR(result.cpu.detections[i].box.y1, result.gpu.detections[i].box.y1, 1e-4f);
+      EXPECT_NEAR(result.cpu.detections[i].box.x2, result.gpu.detections[i].box.x2, 1e-4f);
+      EXPECT_NEAR(result.cpu.detections[i].box.y2, result.gpu.detections[i].box.y2, 1e-4f);
+    }
+  };
+  const vie::GeometryTransform geometry = identity(32, 32);
+  vie::DecoderConfig config = config_for(kClasses);
+
+  {
+    // Every score is below the threshold: no candidate reaches the map stage.
+    std::vector<float> values = blank();
+    for (int p = 0; p < kPredictions; ++p) set_box(values, p, 8.f, 8.f, 2.f, 2.f);
+    const CpuCudaDetection result = run_detection_case(values, kClasses, config, geometry);
+    expect_same(result, values.size());
+    EXPECT_TRUE(result.gpu.detections.empty());
+    EXPECT_EQ(result.gpu.d2h_bytes, 0u);
+  }
+  {
+    // Equality passes (>= threshold); the next float below is rejected.
+    std::vector<float> values = blank();
+    set_box(values, 0, 4.f, 4.f, 2.f, 2.f);
+    set_score(values, 0, 0, 0.5f);
+    set_box(values, 1, 10.f, 4.f, 2.f, 2.f);
+    set_score(values, 1, 0, 0.4999999f);
+    const CpuCudaDetection result = run_detection_case(values, kClasses, config, geometry);
+    expect_same(result, values.size());
+    ASSERT_EQ(result.gpu.detections.size(), 1u);
+    EXPECT_EQ(result.gpu.detections[0].class_id, 0);
+  }
+  {
+    // Equal scores keep prediction order on both paths.
+    std::vector<float> values = blank();
+    set_box(values, 0, 3.f, 3.f, 2.f, 2.f);
+    set_score(values, 0, 1, 0.9f);
+    set_box(values, 1, 10.f, 10.f, 2.f, 2.f);
+    set_score(values, 1, 1, 0.9f);
+    const CpuCudaDetection result = run_detection_case(values, kClasses, config, geometry);
+    expect_same(result, values.size());
+    ASSERT_EQ(result.gpu.detections.size(), 2u);
+    EXPECT_EQ(result.gpu.detections[0].box.x1, 2.f);
+    EXPECT_EQ(result.gpu.detections[1].box.x1, 9.f);
+  }
+  {
+    // IoU is exactly 0.5: >= suppresses; the next float above keeps both.
+    std::vector<float> values = blank();
+    set_box(values, 0, 1.5f, 1.f, 3.f, 2.f);
+    set_score(values, 0, 0, 0.9f);
+    set_box(values, 1, 2.5f, 1.f, 3.f, 2.f);
+    set_score(values, 1, 0, 0.8f);
+    CpuCudaDetection at_boundary = run_detection_case(values, kClasses, config, geometry);
+    expect_same(at_boundary, values.size());
+    EXPECT_EQ(at_boundary.gpu.detections.size(), 1u);
+    config.iou_threshold = 0.5000001f;
+    CpuCudaDetection above_boundary = run_detection_case(values, kClasses, config, geometry);
+    expect_same(above_boundary, values.size());
+    EXPECT_EQ(above_boundary.gpu.detections.size(), 2u);
+    config.iou_threshold = 0.5f;
+  }
+  {
+    // Same box, different classes: class-aware keeps both, agnostic keeps one.
+    std::vector<float> values = blank();
+    set_box(values, 0, 4.f, 4.f, 2.f, 2.f);
+    set_score(values, 0, 0, 0.95f);
+    set_box(values, 1, 4.f, 4.f, 2.f, 2.f);
+    set_score(values, 1, 1, 0.9f);
+    const CpuCudaDetection aware = run_detection_case(values, kClasses, config, geometry);
+    expect_same(aware, values.size());
+    ASSERT_EQ(aware.gpu.detections.size(), 2u);
+    EXPECT_EQ(aware.gpu.detections[0].class_id, 0);
+    EXPECT_EQ(aware.gpu.detections[1].class_id, 1);
+    config.class_aware_nms = false;
+    const CpuCudaDetection agnostic = run_detection_case(values, kClasses, config, geometry);
+    expect_same(agnostic, values.size());
+    EXPECT_EQ(agnostic.gpu.detections.size(), 1u);
+    config.class_aware_nms = true;
+  }
+  {
+    // One box clips to zero area and is dropped after mapping; a huge box clips
+    // to the image and survives.
+    std::vector<float> values = blank();
+    set_box(values, 0, 2.f, 2.f, 4.f, 4.f);
+    set_score(values, 0, 0, 0.9f);
+    set_box(values, 1, -2.f, -2.f, 4.f, 4.f);
+    set_score(values, 1, 0, 0.95f);
+    set_box(values, 2, 16.f, 16.f, 100.f, 100.f);
+    set_score(values, 2, 0, 0.85f);
+    const CpuCudaDetection result = run_detection_case(values, kClasses, config, geometry);
+    expect_same(result, values.size());
+    ASSERT_EQ(result.gpu.detections.size(), 2u);
+    EXPECT_EQ(result.gpu.detections[0].box.x1, 0.f);
+    EXPECT_EQ(result.gpu.detections[1].box.x2, 32.f);
+  }
+  {
+    // NMS off: the top-k cut maps one candidate and only the candidate array
+    // crosses the bus, so d2h_bytes is 1 * 48.
+    std::vector<float> values = blank();
+    set_box(values, 0, 4.f, 4.f, 2.f, 2.f);
+    set_score(values, 0, 0, 0.9f);
+    set_box(values, 1, 10.f, 10.f, 2.f, 2.f);
+    set_score(values, 1, 1, 0.8f);
+    config.nms_enabled = false;
+    config.pre_nms_top_k = 1;
+    const CpuCudaDetection result = run_detection_case(values, kClasses, config, geometry);
+    expect_same(result, values.size());
+    ASSERT_EQ(result.gpu.detections.size(), 1u);
+    EXPECT_EQ(result.gpu.candidates_before_nms, 1);
+    EXPECT_EQ(result.gpu.d2h_bytes, 48u);
+    config.nms_enabled = true;
+    config.pre_nms_top_k = 1000;
+  }
 }
 
 TEST(DecoderBenchmark, CudaStages) {
