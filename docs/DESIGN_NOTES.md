@@ -270,3 +270,81 @@ runtime.models().unload("seg");
 
 详见 [docs/RUNTIME_ARCHITECTURE.md](docs/RUNTIME_ARCHITECTURE.md) 和 [examples/multi_model_runtime.cpp](examples/multi_model_runtime.cpp)。
 
+## CUDA 异步输入所有权（Phase 14A）
+
+Phase 14A 只处理“一块 CPU 图像如何安全地变成一次 CUDA 推理的输入”，不改变
+Decoder、Batch 策略或 Runtime 的公开结果类型。
+
+### 所有权分类
+
+| 对象 | 谁分配 | 谁释放 | 生命周期保证 |
+|---|---|---|---|
+| `ImageInput` | 调用方 | 调用方 | 永远是非拥有描述符；`Borrowed` 只在同步 `execute()` 期间有效 |
+| `InferenceRequest::owned_pixels` | `Runtime::submit()` | 请求析构 | 深拷贝，请求入队后调用方可立即释放源缓冲 |
+| `CudaAsyncInput` | `stage()` / `stage_async()` | 对象析构 | 独占 pinned host 暂存、设备缓冲和完成 Event；移动即转移 |
+| `TensorStorage`（CUDA async） | `cudaMallocAsync` | `cudaFreeAsync` | 释放排在该 stream 已入队操作之后；Storage 持有 `shared_ptr<CudaState>` 保活 stream |
+| `CudaStream` / `CudaEvent` / `PinnedHostBuffer` | `create()` / `allocate()` | RAII 析构 | stream 析构先排空再销毁；event 析构不隐式等待 |
+
+`CudaInputBuffer` 现在是 `CudaAsyncInput` 的同步外观：`stage()` 返回时 H2D 已完成、
+host 暂存已释放，设备指针可直接交给 preprocess。Runtime 的
+`ModelInstance::infer_async()` 仍只在这个 worker 内部 staging，不把 CUDA 输入
+跨队列保存。
+
+### 生命周期状态机
+
+```
+Created -> Validated -> CopyInProgress -> Ready -> Released
+   \          \              \            \
+    +----------+--------------+------------+--> Failed -> Released
+```
+
+`CudaAsyncStateMachine` 用 CAS 拒绝跳步、重复完成和 Released 复活；`Failed`
+是终态（只能转 Released），后续 `wait()` 重复报告同一个失败，不会重试一次
+字节内容未知的传输。`Ready` 仍拥有设备缓冲，不是终态。
+
+`wait()` 幂等且线程安全；`ready()` 的 NotReady 是正常在途状态，不是错误。
+两个入口都会在 H2D 完成后释放 pinned host 暂存。析构若遇到在途拷贝，会等待
+这一笔传输（大小固定，因此等待有界）后释放 host，不调用
+`cudaDeviceSynchronize` 掩盖错误。
+
+### 数据路径
+
+```
+CPU 图像 --memcpy--> pinned host --cudaMemcpyAsync--> cudaMallocAsync 设备缓冲
+                                              |
+                                         CudaEvent
+                                              |
+                                     wait()/ready() -> preprocess
+```
+
+设备缓冲的 `cudaFreeAsync` 与 H2D、preprocess、Decoder 共用 `DeviceContext` 的
+stream（Decoder 目前仍使用默认 stream；legacy default stream 的隐式同步会排在
+context stream 之后）。Storage 的释放函数通过 `release_context_` 取回
+`CudaState`，`release_owner_` 在析构函数体执行期间仍持有它，因此不会出现
+“stream 已销毁、free 还在入队”的窗口。
+
+### 修复的缺陷
+
+- `cuda_stage_byte_count()` 过去只计算 `row_bytes*height`，CHW 图像只上传第一个
+  plane；现在按 `row_bytes*height*channels` 计算，并新增
+  `cuda_stage_row_bytes()` 统一解析 HWC/CHW 的行距。
+- `TensorStorage` 过去只有同步 `cudaFree`，无法表达“释放排在流上工作之后”；
+  新增 `allocate_cuda_async()` 使用 `cudaMallocAsync`/`cudaFreeAsync`。
+- `CudaState` 过去直接持有裸 `cudaStream_t` 且析构不排空；现在持有
+  `CudaStream`，析构先 `cudaStreamSynchronize` 再 `cudaStreamDestroy`，并恢复
+  创建时的 device（析构无法报告失败，不能依赖“当前 device 恰好正确”）。
+- 手写 `cudaEvent` 的流程改为 `CudaEvent` RAII；事件析构不等待，需要读取
+  其保护内存的调用方显式 `synchronize()`。
+
+### 边界与限制
+
+- `Runtime::submit()` 仍拒绝非 CPU 输入（`Unsupported`），不伪造 CUDA Runtime
+  异步；`CudaAsyncInput` 目前是 worker 内部 staging 的底层设施，不是公开的
+  Runtime 输入句柄。
+- 没有 pinned 内存池；每次 `stage()` 单独分配/释放 pinned 缓冲。`pinned()==false`
+  表示驱动拒绝了 pinned 分配，已回退到 pageable，传输仍正确但不保证同样的
+  重叠语义。
+- `stage_async()` 只重叠“多次上传”或“上传与主机准备”，当前 Runtime 的 CUDA
+  分支仍是同步 staging，不存在已证明的 H2D/推理计算重叠。
+- 未启用 CUDA Batch>1；`Yolov8BatchCuda` 的两个用例保持禁用。
+

@@ -20,6 +20,14 @@ class Tensor {
 
   static Tensor zeros(const DeviceContext& device, DataType dtype,
                        std::vector<std::int64_t> shape);
+  // Allocates uninitialized storage of the requested shape. CPU storage is a
+  // host allocation; CUDA storage is a stream-ordered cudaMallocAsync on the
+  // context stream, so the allocation (and its later cudaFreeAsync) is ordered
+  // against every operation queued on that stream. The returned tensor is
+  // contiguous with zero byte offset. Values are unspecified: a caller that
+  // reads them before writing is reading indeterminate data.
+  static Tensor allocate(const DeviceContext& device, DataType dtype,
+                         std::vector<std::int64_t> shape);
   static Tensor from_host(const DeviceContext& device, DataType dtype,
                            std::vector<std::int64_t> shape, const void* src,
                            std::size_t src_bytes);

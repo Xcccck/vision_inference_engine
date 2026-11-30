@@ -6,6 +6,7 @@
 
 namespace vie {
 
+class CudaStream;
 struct CudaState;
 
 // CPU context, or one CUDA device plus a stream owned for the context lifetime.
@@ -20,6 +21,12 @@ class DeviceContext {
   DeviceType device() const noexcept { return device_; }
   int device_id() const noexcept { return device_id_; }
   const std::shared_ptr<CudaState>& execution_state() const noexcept { return cuda_; }
+
+  // The owning CUDA stream of this context. The reference is valid while this
+  // context, or any copy sharing its state, is alive. Throws Unsupported on a
+  // CPU context or in a build without CUDA. Used to order stream-ordered
+  // allocation and asynchronous H2D against the context's own work.
+  const CudaStream& stream() const;
 
   void synchronize() const;
 

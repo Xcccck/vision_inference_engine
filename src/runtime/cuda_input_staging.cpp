@@ -21,7 +21,7 @@ std::size_t mul_checked(std::size_t lhs, std::size_t rhs, const char* what) {
 
 }  // namespace
 
-std::size_t cuda_stage_byte_count(const ImageInput& image) {
+std::size_t cuda_stage_row_bytes(const ImageInput& image) {
   if (image.data == nullptr) {
     throw VieError(ErrorCode::InvalidArgument, "cuda input staging requires a non-null image buffer");
   }
@@ -33,55 +33,39 @@ std::size_t cuda_stage_byte_count(const ImageInput& image) {
   if (elem == 0) {
     throw VieError(ErrorCode::InvalidArgument, "cuda input staging image dtype has no size");
   }
-  // A row is either an explicit stride or a tightly packed width*channels*elem.
-  const std::size_t tight_row =
-      mul_checked(mul_checked(static_cast<std::size_t>(image.width),
-                              static_cast<std::size_t>(image.channels), "width*channels"),
-                  elem, "channels*dtype_size");
-  std::size_t row_bytes = image.row_stride_bytes != 0 ? image.row_stride_bytes : tight_row;
+  // A row is either an explicit stride or tightly packed. For HWC one row holds
+  // every channel; for CHW one row is a single channel plane row.
+  const std::size_t row_pixels =
+      image.layout == ImageLayout::Chw
+          ? static_cast<std::size_t>(image.width)
+          : mul_checked(static_cast<std::size_t>(image.width),
+                        static_cast<std::size_t>(image.channels), "width*channels");
+  const std::size_t tight_row = mul_checked(row_pixels, elem, "row_pixels*dtype_size");
+  const std::size_t row_bytes = image.row_stride_bytes != 0 ? image.row_stride_bytes : tight_row;
   if (row_bytes < tight_row) {
     throw VieError(ErrorCode::InvalidArgument,
                    "cuda input staging row stride is smaller than one packed row");
   }
-  return mul_checked(row_bytes, static_cast<std::size_t>(image.height), "row_bytes*height");
+  return row_bytes;
+}
+
+std::size_t cuda_stage_byte_count(const ImageInput& image) {
+  const std::size_t row_bytes = cuda_stage_row_bytes(image);
+  // CHW stores one contiguous plane per channel; HWC packs all channels into
+  // each row and has exactly one plane.
+  const std::size_t planes = image.layout == ImageLayout::Chw
+                                 ? static_cast<std::size_t>(image.channels)
+                                 : 1;
+  return mul_checked(mul_checked(row_bytes, static_cast<std::size_t>(image.height),
+                                 "row_bytes*height"),
+                     planes, "row_bytes*height*planes");
 }
 
 CudaInputBuffer CudaInputBuffer::stage(const ImageInput& cpu_image, const DeviceContext& device) {
-  // Only ever stages a Runtime-owned CPU image onto a CUDA execution device.
-  if (cpu_image.device != DeviceType::Cpu) {
-    throw VieError(ErrorCode::InvalidArgument,
-                   "cuda input staging source must be a CPU image");
-  }
-  if (device.device() != DeviceType::Cuda) {
-    throw VieError(ErrorCode::InvalidArgument,
-                   "cuda input staging target execution device is not CUDA");
-  }
-
-  // Validates dimensions/stride and computes the exact transfer span, reusing
-  // the same row layout the request deep copy produced (see InferenceRequest).
-  const std::size_t total_bytes = cuda_stage_byte_count(cpu_image);
-  const std::size_t elem = dtype_size(cpu_image.dtype);
-  const std::size_t tight_row = static_cast<std::size_t>(cpu_image.width) *
-                                static_cast<std::size_t>(cpu_image.channels) * elem;
-  const std::size_t row_bytes =
-      cpu_image.row_stride_bytes != 0 ? cpu_image.row_stride_bytes : tight_row;
-
-  // Tensor::from_host allocates a cudaMalloc buffer, issues a stream-ordered
-  // H2D on the device's stream, and synchronizes before returning, so the bytes
-  // are on device (and the CPU source is safe to release/reuse) once it returns.
-  // The returned Tensor owns the device memory via shared_ptr<TensorStorage>.
-  Tensor buffer = Tensor::from_host(device, DataType::Uint8,
-                                    {static_cast<std::int64_t>(cpu_image.height),
-                                     static_cast<std::int64_t>(row_bytes)},
-                                    cpu_image.data, total_bytes);
-
-  ImageInput staged = cpu_image;
-  staged.data = buffer.device_data();
-  staged.device = DeviceType::Cuda;
-  staged.device_id = device.device_id();
-  staged.row_stride_bytes = row_bytes;
-
-  return CudaInputBuffer(std::move(buffer), staged);
+  // CudaAsyncInput validates the source/target, resolves the CHW/HWC span,
+  // allocates the stream-ordered device buffer, copies through a pinned (or
+  // pageable fallback) host staging buffer, records completion, and waits.
+  return CudaInputBuffer(CudaAsyncInput::stage(cpu_image, device));
 }
 
 }  // namespace vie

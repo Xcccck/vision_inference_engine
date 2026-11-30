@@ -92,6 +92,7 @@ add_library(vie
   src/core/types.cpp
   src/core/device_context.cpp
   src/core/tensor_storage.cpp
+  src/core/cuda_resources.cpp
   src/core/tensor.cpp
   src/core/cuda_memory.cpp
   src/config/inference_config.cpp
@@ -144,6 +145,7 @@ add_library(vie
   src/runtime/batch_execution_queue.cpp
   src/runtime/execution_resource_manager.cpp
   src/runtime/cuda_input_staging.cpp
+  src/runtime/cuda_async_input.cpp
   src/runtime/runtime.cpp
   src/diagnostics/ort_profile_parser.cpp
 )
@@ -268,6 +270,7 @@ if(VIE_BUILD_TESTS)
     tests/test_runtime_concurrency.cpp
     tests/test_async_lifecycle_audit.cpp
     tests/test_execution_scheduling.cpp
+    tests/test_cuda_async_lifecycle.cpp
     tests/test_ort_profile_parser.cpp
     tests/test_deployment_report.cpp
   )
@@ -295,7 +298,16 @@ if(VIE_BUILD_TESTS)
                                    tests/test_classification_cuda_decoder.cpp
                                    tests/test_semantic_segmentation_cuda.cpp
                                    tests/test_pose_cuda_decoder.cpp
-                                   tests/test_obb_cuda_decoder.cpp)
+                                   tests/test_obb_cuda_decoder.cpp
+                                   tests/test_cuda_async_input.cpp)
+    # The delay kernel used by the destructor-wait test is a CUDA translation
+    # unit of its own; keeping it out of vie_tests lets nvcc use host-compiler
+    # warning flags without fighting the C++ test target's -Wpedantic.
+    add_library(vie_cuda_test_kernels STATIC tests/cuda_async_test_kernels.cu)
+    target_link_libraries(vie_cuda_test_kernels PUBLIC CUDA::cudart)
+    target_compile_options(vie_cuda_test_kernels PRIVATE
+      $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra,-Werror,-Wno-pedantic>)
+    target_link_libraries(vie_tests PRIVATE vie_cuda_test_kernels)
     set_property(TARGET vie_tests APPEND PROPERTY BUILD_RPATH "${CUDAToolkit_LIBRARY_DIR}")
   endif()
   include(GoogleTest)

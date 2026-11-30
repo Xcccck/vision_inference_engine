@@ -68,12 +68,21 @@ Detection 的真实测试明确打开了 fallback，因此它的 CUDA 结论只�
 | 其他任务 batch>1 | 显式 `Unsupported` | 各 Decoder 的 rank/batch 校验 |
 | Runtime `submit` | 只接受 CPU 图像；结果类型固定 `DetectionResult` | `src/runtime/runtime.cpp` |
 | Runtime 动态聚合 | 只对“CPU + Detection + `yolov8_detect_raw` + 动态 batch 轴”的模型形成 batch>1；其余请求独占一组、立即以 batch=1 执行 | `ModelInstance::supports_batch_inference()`、`InferenceRequest::batchable`、`DynamicBatchAggregator`（Phase 16 修复） |
-| CUDA 异步 | Runtime 拒绝 CUDA 输入；CPU→CUDA staging 只发生在已加载 CUDA 模型的 worker 内 | `CudaInputBuffer::stage` |
+| CUDA 异步输入 | `CudaAsyncInput` 独占 pinned host 暂存、`cudaMallocAsync` 设备缓冲和完成 Event；`CudaInputBuffer` 是它的同步外观。Runtime 仍拒绝 CUDA 输入，没有跨队列的 CUDA 异步请求 | `tests/test_cuda_async_input.cpp`、`tests/test_cuda_async_lifecycle.cpp` |
 
 Phase 16 修复前的缺陷：聚合器只看 `ImageInput.device`（Runtime 恒为 CPU），
 静态图模型在默认 `max_batch_size=4` 下会被合成 batch=2，后端 shape 检查让整批 future 失败；
 CUDA 模型同样会被合成 batch>1，由 Decoder 拒绝。现在由模型能力在 `submit()` 时冻结，
 非 batchable 请求永不共享分组。
+
+Phase 14A 更新：`CudaInputBuffer` 不再是手写 memcpy + `cudaDeviceSynchronize` 的包装，
+而是 `CudaAsyncInput` 的同步外观（`stage()` 返回时 H2D 已完成）。异步路径由
+`CudaAsyncInput::stage_async()` 提供：pinned host → `cudaMemcpyAsync`（走 `DeviceContext`
+的 stream）→ `CudaEvent`；`ready()` 的 NotReady 是正常在途状态，`wait()` 幂等且可多线程
+调用。设备缓冲用 `cudaMallocAsync`/`cudaFreeAsync` 绑定同一 stream，释放排在已入队工作
+之后；`TensorStorage` 通过 type-erased owner 保活 `CudaState`。本次修复的真实缺陷是
+CHW 图像只上传第一个 plane。边界不变：Runtime 不接收 CUDA `ImageInput`，`stage_async()`
+只是底层设施，没有与推理计算重叠的证据。
 
 ## 4. CUDA EP 逐模型差异
 
@@ -143,25 +152,35 @@ Phase 16 修复：`vie_model_inspect --manifest M --cpu/--cuda` 之前只校验�
 这些模型不在导出脚本内，属于“当前可复现、新环境不可复现”。本轮审计时全部存在，
 `build-ort-gpu` 的 2 个跳过项都不是真实模型缺失（见 §8）。
 
-## 8. 本轮验证结果
+## 8. 本轮验证结果（Phase 14A 复测）
 
-| 构建 | 用例 | 结果 |
-|---|---:|---|
-| `build`（无 ORT/CUDA） | 358 | 358 passed |
-| `build-cuda`（CUDA，无 ORT） | 426 | 426 passed（2 个 `Yolov8BatchCuda` 显式禁用） |
-| `build-ort`（ORT CPU） | 438 | 438 passed |
-| `build-ort-gpu`（ORT CUDA） | 542 | 542 passed；2 skipped（CUDA 下并发计时证明不成立）、2 disabled |
-| `build-opencv`（ORT + OpenCV） | 459 | 459 passed |
-| `build-asan-ort` | 458 | 458 passed（`detect_leaks=0`；LSan 单独报告 libonnxruntime 内部 512 字节全局泄漏） |
-| compute-sanitizer memcheck | 71 个 CUDA kernel/Decoder 用例 | 0 errors |
-| TSan | — | 不可用：容器 ASLR 使 TSan shadow 映射失败（Phase 8.3.1 已记录，本轮复现同类失败） |
-| 部署 Python 测试 | 20 | 20 passed |
+以各构建目录的 CMake Cache 为准：
+
+| 构建 | 关键配置 | 用例 | 结果 |
+|---|---|---:|---|
+| `build` | Release；CUDA/ORT/OpenCV 全 OFF | 399 | 399 passed |
+| `build-ort` | Release；ORT CPU | 479 | 479 passed |
+| `build-opencv` | Release；ORT + OpenCV | 500 | 500 passed |
+| `build-cuda` | Release；CUDA，无 ORT | 481 | 481 passed；2 个 `Yolov8BatchCuda` 显式禁用 |
+| `build-ort-gpu` | Release；CUDA + ORT GPU 包 | 597 执行 | 0 failed；2 skipped（CUDA 下并发计时证明不成立）、2 disabled |
+| `build-opencv-cuda` | Release；CUDA + ORT GPU 包 + OpenCV | 618 执行 | 0 failed；2 skipped、2 disabled |
+| `build-asan` | Debug；OpenCV；`-fsanitize=address` | 415 | 415 passed（ASan + LeakSanitizer） |
+| compute-sanitizer | memcheck / racecheck / initcheck | 13 个 `CudaAsyncInput.*` / `CudaAsyncPerf.*` | 三项均 0 errors |
+| TSan | `build-tsan`（Debug） | — | **NOT VERIFIED**：容器内 `ThreadSanitizer: unexpected memory mapping`，非代码失败 |
+| 部署 Python 测试 | — | 20 | 20 passed |
+
+用例数相对 Phase 16 审计的增长来自两个新文件：`tests/test_cuda_async_lifecycle.cpp`
+加入所有构建，`tests/test_cuda_async_input.cpp` 只加入 CUDA 构建。Phase 16 的
+`build-asan-ort`（458 passed，`detect_leaks=0`）未被本次重跑覆盖，ASan 结论以上表
+`build-asan` 为准。
 
 `build-cuda` 在本轮之前无法链接：`tests/test_cuda_decoder_e2e.cpp` 引用 ORT CUDA Backend，
 却被无条件加入 `VIE_ENABLE_CUDA` 构建。Phase 16 把该文件移入
 `VIE_ENABLE_ONNXRUNTIME_CUDA` 条件后修复。
 
-## 9. 缺陷与修复（Phase 16）
+## 9. 缺陷与修复
+
+### Phase 16
 
 | 级别 | 缺陷 | 修复 |
 |---|---|---|
@@ -176,6 +195,19 @@ Phase 16 修复：`vie_model_inspect --manifest M --cpu/--cuda` 之前只校验�
 | P2 | CUDA Backend 输出先 `Tensor::zeros` 再 D2D 拷贝（多一次设备写），并用设备级同步 | 正确性无问题，性能可优化 |
 | P2 | `Runtime::start()` 在 shutdown 后不能真正重启 | 记录 |
 | P2 | `vie_deploy_verify` 只支持 Detection | 记录；Phase 17-D 建议 |
+
+### Phase 14A
+
+| 级别 | 缺陷 | 修复 |
+|---|---|---|
+| P1 | `cuda_stage_byte_count()` 只算 `row_bytes*height`，CHW 图像只上传第一个 plane | 新增 `cuda_stage_row_bytes()` 统一解析 HWC/CHW 行距；CHW 按 `row_bytes*height*channels` 计算 |
+| P1 | CUDA 设备缓冲只有同步 `cudaFree`，无法表达“释放排在流上工作之后” | 新增 `TensorStorage::allocate_cuda_async()`，`cudaMallocAsync`/`cudaFreeAsync` 与 H2D 同 stream；Storage 持有 `CudaState` 保活 stream |
+| P1 | `CudaState` 持裸 `cudaStream_t`，析构不排空，直接 destroy 会丢弃未完成操作 | 改持 `CudaStream` RAII；析构先恢复创建时的 device，再 `cudaStreamSynchronize`、`cudaStreamDestroy` |
+| P2 | 手写 `cudaEvent` 的创建/销毁，无 RAII | `CudaEvent` RAII；析构恢复创建时的 device 后 destroy，不隐式等待，读事件保护内存前显式 `synchronize()` |
+| P2 | `allocate_cuda_async` 在同一实参列表里 `state.get()` 与 `std::move(state)`，求值顺序未指定 | 先保存 `CudaState* raw_state`，再分别传参 |
+| P2 | `PinnedHostBuffer` 的 pageable 回退抛 `std::bad_alloc`，不是项目错误类型 | catch 后转 `VieError(Internal)` |
+| P2 | `CudaAsyncInput`/`CudaStream`/`CudaEvent` 默认构造在头文件内联，pimpl 析构需要完整类型 | 改为头文件声明、`.cpp` 中 `= default` |
+| P3 | `TensorStorage` 析构注释把“析构函数体先于成员析构”描述反了 | 注释改为准确描述 `release_owner_` 的保活时机 |
 
 ## 10. 建议路线
 
@@ -196,4 +228,6 @@ Phase 16 修复：`vie_model_inspect --manifest M --cpu/--cuda` 之前只校验�
 
 VIE 已经是一个“七类任务、CPU 全验证、CUDA 五类全验证、另两类部分验证”的推理引擎；
 它不是“任意 ONNX 拖进来就能部署”的通用平台：预处理语义必须由用户补齐，CUDA 严格模式
-必须逐模型确认，异步 Runtime 只覆盖 CPU Detection。
+必须逐模型确认，异步 Runtime 只覆盖 CPU Detection。CUDA 异步输入的 RAII 所有权与
+生命周期已有底层设施（`CudaAsyncInput`/`CudaInputBuffer`），但尚未开放 Runtime 级的
+CUDA 异步请求入口，也没有已证明的 H2D/计算重叠。

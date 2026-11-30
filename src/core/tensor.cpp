@@ -89,6 +89,32 @@ Tensor Tensor::zeros(const DeviceContext& device, DataType dtype, std::vector<st
                 device.device_id());
 }
 
+Tensor Tensor::allocate(const DeviceContext& device, DataType dtype,
+                        std::vector<std::int64_t> shape) {
+  if (dtype == DataType::Unknown) {
+    throw VieError(ErrorCode::InvalidArgument, "cannot allocate a tensor with an unknown dtype");
+  }
+  if (!is_concrete_shape(shape)) {
+    throw VieError(ErrorCode::InvalidArgument, "tensor shape must be concrete and non-empty");
+  }
+  const auto strides = row_major_strides(shape);
+  const std::size_t bytes = checked_mul(checked_numel(shape), dtype_size(dtype));
+  std::shared_ptr<TensorStorage> storage;
+  if (device.device() == DeviceType::Cpu) {
+    storage = TensorStorage::allocate_host(bytes, device.device_id());
+  } else if (device.device() == DeviceType::Cuda) {
+    if (device.execution_state() == nullptr) {
+      throw VieError(ErrorCode::Unsupported, "CUDA tensor allocation is not available in this build");
+    }
+    storage = TensorStorage::allocate_cuda_async(device.device_id(), bytes,
+                                                 device.execution_state());
+  } else {
+    throw VieError(ErrorCode::Unsupported, "tensor allocation supports CPU and CUDA only");
+  }
+  return Tensor(std::move(storage), dtype, std::move(shape), strides, 0, device.device(),
+                device.device_id());
+}
+
 Tensor Tensor::from_host(const DeviceContext& device, DataType dtype, std::vector<std::int64_t> shape,
                          const void* src, std::size_t src_bytes) {
   Tensor tensor = zeros(device, dtype, std::move(shape));

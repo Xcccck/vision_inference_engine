@@ -28,4 +28,12 @@ void DeviceContext::synchronize() const {
   synchronize_cuda_state(*cuda_);
 }
 
+const CudaStream& DeviceContext::stream() const {
+  if (device_ != DeviceType::Cuda || cuda_ == nullptr) {
+    throw VieError(ErrorCode::Unsupported,
+                   "device context has no CUDA stream (CPU context or CUDA build missing)");
+  }
+  return cuda_state_stream(*cuda_);
+}
+
 }  // namespace vie
