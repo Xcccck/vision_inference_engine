@@ -238,12 +238,16 @@ __global__ void nms_kernel(const GpuCandidate* items, int count, float iou_thres
       kept += 1;
     }
     __syncthreads();
-    if (!take) continue;
-    for (int j = i + 1 + threadIdx.x; j < count; j += blockDim.x) {
-      if (suppressed[j] != 0) continue;
-      if (class_aware && items[j].class_id != items[i].class_id) continue;
-      if (cuda_iou(items[i], items[j]) >= iou_threshold) suppressed[j] = 1;
+    if (take) {
+      for (int j = i + 1 + threadIdx.x; j < count; j += blockDim.x) {
+        if (suppressed[j] != 0) continue;
+        if (class_aware && items[j].class_id != items[i].class_id) continue;
+        if (cuda_iou(items[i], items[j]) >= iou_threshold) suppressed[j] = 1;
+      }
     }
+    // Unconditional barrier so every thread reaches it each iteration. The old
+    // "continue" skipped this barrier for a rejected candidate; it was uniform
+    // and harmless, but compute-sanitizer racecheck cannot prove that.
     __syncthreads();
   }
   if (threadIdx.x == 0) *kept_count = kept;
@@ -425,6 +429,12 @@ CudaDetectionPass decode_yolov8_cuda_pass(const Tensor& tensor, const DecoderCon
   pass.d2h_ms = static_cast<double>(copy_ms);
   pass.sort_ms = static_cast<double>(sort_ms);
   pass.nms_ms = static_cast<double>(nms_ms);
+  if (mapped_count > 0) {
+    pass.d2h_bytes += static_cast<std::size_t>(mapped_count) * sizeof(GpuCandidate);
+  }
+  if (*config.nms_enabled && kept_count > 0) {
+    pass.d2h_bytes += static_cast<std::size_t>(kept_count) * sizeof(int);
+  }
   const auto push_kept = [&](const GpuCandidate& item) {
     CudaKeptPrediction kept;
     kept.model_box = BoundingBox{item.model_x1, item.model_y1, item.model_x2, item.model_y2};
@@ -462,6 +472,7 @@ DetectionResult decode_yolov8_cuda(const Tensor& tensor, const DecoderConfig& co
   result.candidates_before_nms = pass.candidates_before_nms;
   result.gpu_execute_ms = pass.gpu_execute_ms;
   result.d2h_ms = pass.d2h_ms;
+  result.d2h_bytes = pass.d2h_bytes;
   result.detections.reserve(pass.kept.size());
   for (const CudaKeptPrediction& item : pass.kept) {
     result.detections.push_back(Detection{item.original_box, item.score, item.class_id});

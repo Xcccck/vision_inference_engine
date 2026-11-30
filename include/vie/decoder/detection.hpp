@@ -38,8 +38,13 @@ struct Detection {
 // decoder copies only the kept boxes back before filling this struct.
 //
 // The four timing fields below belong to this image's decode, not to any
-// Detection. They are zero unless that decoder measured them. YOLOv8 does not
-// write sort_ms or d2h_bytes; its sort stays inside its own timing.
+// Detection. They are zero unless that decoder measured them.
+//
+// YOLOv8 CUDA writes gpu_execute_ms (emit through NMS), d2h_ms, and
+// d2h_bytes. That byte count is the pre-NMS candidate payload (mapped * 48
+// bytes) plus the kept indices when NMS ran (kept * 4 bytes); the counter
+// reads are control metadata and are excluded. Its sort stays inside
+// gpu_execute_ms, so sort_ms is 0. The raw tensor never leaves the device.
 //
 // RT-DETR CUDA, one decode_batch call, legacy default stream:
 //   gpu_execute_ms  decode kernel only

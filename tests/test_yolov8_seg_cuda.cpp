@@ -351,6 +351,12 @@ TEST(YoloV8SegCuda, RealCpuEpOutputsDriveCudaDecoder) {
   ASSERT_EQ(cudaMemGetInfo(&free_after, &total), cudaSuccess);
   EXPECT_EQ(timed.instances.size(), cpu_batch.instances.size());
   EXPECT_FALSE(timing.masks_copied_to_host);
+  if (timing.instances > 0) {
+    EXPECT_GT(timing.d2h_bytes, 0u);
+  }
+  EXPECT_EQ(timing.d2h_bytes, static_cast<std::size_t>(timing.candidates_before_nms) * 48u +
+                                  static_cast<std::size_t>(timing.instances) * 4u);
+  EXPECT_LT(timing.d2h_bytes, prediction.numel() * sizeof(float));
   std::ofstream out("/tmp/vie_phase433_cuda_real.txt");
   out << "label=cuda_decoder_on_cpu_ep_tensors\n";
   out << "output0=" << prediction.shape()[1] << "x" << prediction.shape()[2]
@@ -358,6 +364,7 @@ TEST(YoloV8SegCuda, RealCpuEpOutputsDriveCudaDecoder) {
   out << "instances=" << cpu_batch.instances.size() << " mask=" << image_width << "x" << image_height
       << " exact_cpu_match=1\n";
   out << "gpu_ms=" << timing.gpu_ms << " wall_ms=" << timing.wall_ms << " d2h_ms=" << timing.d2h_ms
+      << " d2h_bytes=" << timing.d2h_bytes << " candidates_before_nms=" << timing.candidates_before_nms
       << " mask_alloc_ms=" << timing.mask_alloc_ms << "\n";
   out << "free_before=" << free_before << " free_after=" << free_after
       << " retained_bytes=" << (free_before > free_after ? free_before - free_after : 0) << "\n";

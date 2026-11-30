@@ -33,6 +33,18 @@
 结论：七类任务的 CPU 路径都有真实模型验证；CUDA 路径中五类 `Verified`，
 Detection 与 Instance Segmentation 只能算 `Partial`。
 
+### Phase 13 复审更新
+
+- Detection 的严格 CUDA 真实模型验证已用 opset 18 导出完成（`vie_deploy_verify
+  --mode all`，报告 PASS）；opset 20 的 `yolov8n.onnx` 因 ORT 1.20.1 CUDA EP 缺
+  Resize v19 kernel 在建 Session 时失败，属 Backend 限制，不是 Decoder 缺陷。
+- Instance Segmentation 的真实模型三模式部署报告为 PASS（框 + mask 数值比较）；
+  C++ 用例中的 `YoloV8SegCuda.RealCpuEpOutputsDriveCudaDecoder` 仍只覆盖
+  “真实 CPU EP 输出 → CUDA Decoder”。
+- YOLOv8 Detection 与 Segmentation 的 CUDA timing 现在都记录 `d2h_bytes`：
+  Detection 为 `mapped * 48 + kept * 4`；Segmentation 为
+  `candidates_before_nms * 48 + instances * 4`，mask 不回传。
+
 ## 2. 执行路径
 
 | 路径 | 组成 | 可达性 | 结论 |

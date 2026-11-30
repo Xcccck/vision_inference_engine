@@ -298,10 +298,12 @@ SegmentationBatch decode_yolov8_seg_cuda(const DecoderInput& input, const Decode
       timing->prototype_channels = config.mask_channels;
       timing->prototype_width = proto_w;
       timing->prototype_height = proto_h;
+      timing->candidates_before_nms = detected.candidates_before_nms;
       timing->detection_ms = detected.gpu_execute_ms;
       timing->sort_ms = detected.sort_ms;
       timing->nms_ms = detected.nms_ms;
       timing->d2h_ms = detected.d2h_ms;
+      timing->d2h_bytes = detected.d2h_bytes;
       timing->gpu_ms = detected.gpu_execute_ms;
       timing->wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall_start).count();
       timing->includes_allocation = true;
@@ -444,6 +446,7 @@ SegmentationBatch decode_yolov8_seg_cuda(const DecoderInput& input, const Decode
     timing->prototype_channels = config.mask_channels;
     timing->prototype_width = proto_w;
     timing->prototype_height = proto_h;
+    timing->candidates_before_nms = detected.candidates_before_nms;
     timing->detection_ms = detected.gpu_execute_ms;
     timing->sort_ms = detected.sort_ms;
     timing->nms_ms = detected.nms_ms;
@@ -453,6 +456,7 @@ SegmentationBatch decode_yolov8_seg_cuda(const DecoderInput& input, const Decode
     timing->resize_ms = resize_ms;
     timing->gpu_ms = detected.gpu_execute_ms + static_cast<double>(gather_ms + reconstruct_ms + crop_ms + resize_ms);
     timing->d2h_ms = detected.d2h_ms;
+    timing->d2h_bytes = detected.d2h_bytes;
     timing->mask_alloc_ms = alloc_ms;
     timing->wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall_start).count();
     timing->includes_allocation = true;

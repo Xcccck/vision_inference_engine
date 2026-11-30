@@ -86,6 +86,11 @@ TEST(YoloV8DecoderCuda, MatchesCpuOnSyntheticPredictions) {
   EXPECT_EQ(first.results[0].execution_device_id, 0);
   EXPECT_GT(first.results[0].gpu_execute_ms, 0);
   EXPECT_EQ(first.results[0].candidates_before_nms, cpu_batch.results[0].candidates_before_nms);
+  EXPECT_EQ(cpu_batch.results[0].d2h_bytes, 0u);
+  EXPECT_EQ(first.results[0].d2h_bytes,
+            static_cast<std::size_t>(first.results[0].candidates_before_nms) * 48u +
+                first.results[0].detections.size() * 4u);
+  EXPECT_LT(first.results[0].d2h_bytes, host.numel() * sizeof(float));
   for (std::size_t i = 0; i < first.results[0].detections.size(); ++i) {
     EXPECT_EQ(first.results[0].detections[i].class_id, cpu_batch.results[0].detections[i].class_id);
     EXPECT_NEAR(first.results[0].detections[i].confidence, cpu_batch.results[0].detections[i].confidence, 1e-5f);
@@ -200,8 +205,9 @@ TEST(DecoderBenchmark, CudaStages) {
   std::ofstream out("/tmp/vie_phase432_cuda.txt");
   out << "predictions=" << kPredictions << " classes=" << kClasses
       << " before_nms=" << warmup.results[0].candidates_before_nms
-      << " kept=" << warmup.results[0].detections.size() << " runs=" << kRuns << "\n";
-  out << "sync=cudaEventSynchronize around emit/sort/map/nms; D2H of kept boxes is separate\n";
+      << " kept=" << warmup.results[0].detections.size() << " runs=" << kRuns
+      << " d2h_bytes=" << warmup.results[0].d2h_bytes << "\n";
+  out << "sync=cudaEventSynchronize around emit/sort/map/nms; D2H of mapped candidates and kept indices is separate\n";
   out << "filter_map_gpu_mean_ms=" << std::get<0>(filtered) << " p50=" << std::get<1>(filtered)
       << " p95=" << std::get<2>(filtered) << "\n";
   out << "gpu_mean_ms=" << std::get<0>(gpu_time) << " p50=" << std::get<1>(gpu_time)

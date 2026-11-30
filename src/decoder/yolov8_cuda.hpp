@@ -2,6 +2,7 @@
 
 #include "vie/decoder/detection.hpp"
 
+#include <cstddef>
 #include <vector>
 
 namespace vie {
@@ -21,6 +22,10 @@ struct CudaDetectionPass {
   bool nms_applied = false;
   double gpu_execute_ms = 0;
   double d2h_ms = 0;
+  // Payload bytes copied D2H: the pre-NMS candidate array plus the kept
+  // indices when NMS ran. The four counter reads (fault, raw, mapped, kept)
+  // are control metadata and stay out of this number, like RT-DETR.
+  std::size_t d2h_bytes = 0;
   double sort_ms = 0;
   double nms_ms = 0;
 };
